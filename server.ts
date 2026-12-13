@@ -11,6 +11,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -1392,7 +1393,9 @@ async function createServer() {
   // Cross-site request & content-type guard on API routes
   app.use('/api', (req, res, next) => {
     const secFetchSite = req.headers['sec-fetch-site'];
-    const isDownloadGet = req.method === 'GET' && req.path === '/download/linux-bundle.tar.gz';
+    const isDownloadGet =
+      req.method === 'GET' &&
+      (req.path === '/download/linux-bundle.tar.gz' || req.path === '/download/fyxor-netmap.zip');
     if (!isDownloadGet && secFetchSite === 'cross-site') {
       res.status(403).json({ error: 'Cross-site API access is blocked.' });
       return;
@@ -1411,7 +1414,8 @@ async function createServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, version: '2.1.0', features: ['3d-walk', 'glb-export'] });
   });
 
   app.get('/api/capabilities', (req: Request, res: Response) => {
@@ -1423,21 +1427,26 @@ async function createServer() {
     });
   });
 
-  app.get('/api/download/linux-bundle.tar.gz', async (req: Request, res: Response) => {
-    const candidates = [
-      'dist',
-      'desktop',
-      'public',
-      'src',
-      'index.html',
-      'package.json',
-      'tsconfig.json',
-      'vite.config.ts',
-      'server.ts',
-      'install-linux.sh',
-    ];
+  const BUNDLE_CANDIDATES = [
+    'dist',
+    'desktop',
+    'public',
+    'src',
+    'index.html',
+    'package.json',
+    'tsconfig.json',
+    'vite.config.ts',
+    'server.ts',
+    'install-linux.sh',
+    '.env.example',
+    '.gitignore',
+    'SECURITY.md',
+    'metadata.json',
+  ];
+
+  async function resolveBundleItems(): Promise<string[]> {
     const items: string[] = [];
-    for (const item of candidates) {
+    for (const item of BUNDLE_CANDIDATES) {
       try {
         await fs.access(path.join(__dirname, item));
         items.push(item);
@@ -1445,7 +1454,132 @@ async function createServer() {
         // Skip optional paths not present
       }
     }
+    return items;
+  }
 
+  const CRC32_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      table[i] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function crc32(buf: Buffer): number {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  async function collectBundleFiles(
+    relPath: string,
+    out: Array<{ name: string; data: Buffer; mode: number }>
+  ): Promise<void> {
+    const absPath = path.join(__dirname, relPath);
+    const stat = await fs.lstat(absPath);
+    if (stat.isSymbolicLink()) return;
+    const base = path.basename(relPath);
+    if (
+      base === 'node_modules' ||
+      base === 'release' ||
+      base === 'dev-dist' ||
+      base === '.git' ||
+      base === '.env' ||
+      base.startsWith('.env.') && base !== '.env.example' ||
+      base.endsWith('.log')
+    ) {
+      return;
+    }
+    if (stat.isDirectory()) {
+      const entries = await fs.readdir(absPath);
+      entries.sort();
+      for (const entry of entries) {
+        await collectBundleFiles(path.posix.join(relPath.replace(/\\/g, '/'), entry), out);
+      }
+      return;
+    }
+    if (stat.isFile()) {
+      const data = await fs.readFile(absPath);
+      out.push({
+        name: relPath.replace(/\\/g, '/'),
+        data,
+        mode: stat.mode,
+      });
+    }
+  }
+
+  function buildZipArchive(files: Array<{ name: string; data: Buffer; mode: number }>): Buffer {
+    const localChunks: Buffer[] = [];
+    const centralChunks: Buffer[] = [];
+    let offset = 0;
+
+    for (const file of files) {
+      const nameBuf = Buffer.from(file.name, 'utf8');
+      const compressed = zlib.deflateRawSync(file.data, { level: 6 });
+      const crc = crc32(file.data);
+      const isExecutable = (file.mode & 0o111) !== 0 || file.name.endsWith('.sh');
+      const externalAttrs = ((isExecutable ? 0o100755 : 0o100644) << 16) >>> 0;
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+      localHeader.writeUInt16LE(8, 8); // deflate
+      localHeader.writeUInt16LE(0, 10);
+      localHeader.writeUInt16LE(0, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(compressed.length, 18);
+      localHeader.writeUInt32LE(file.data.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localChunks.push(localHeader, nameBuf, compressed);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(0x0314, 4); // Unix + PKZIP 2.0
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0x0800, 8);
+      centralHeader.writeUInt16LE(8, 10);
+      centralHeader.writeUInt16LE(0, 12);
+      centralHeader.writeUInt16LE(0, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(compressed.length, 20);
+      centralHeader.writeUInt32LE(file.data.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE(externalAttrs, 38);
+      centralHeader.writeUInt32LE(offset, 42);
+
+      centralChunks.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + compressed.length;
+    }
+
+    const centralDir = Buffer.concat(centralChunks);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(centralDir.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localChunks, centralDir, eocd]);
+  }
+
+  app.get('/api/download/linux-bundle.tar.gz', async (req: Request, res: Response) => {
+    const items = await resolveBundleItems();
     if (items.length === 0) {
       res.status(404).json({ error: 'Bundle files not found.' });
       return;
@@ -1463,7 +1597,10 @@ async function createServer() {
         '--exclude=dev-dist',
         '--exclude=.git',
         '--exclude=.env',
-        '--exclude=.env.*',
+        '--exclude=.env.local',
+        '--exclude=.env.production',
+        '--exclude=.env.development',
+        '--exclude=.env.test',
         '--exclude=*.log',
         '-czf',
         '-',
@@ -1487,6 +1624,31 @@ async function createServer() {
         tarProc.kill();
       }
     });
+  });
+
+  app.get('/api/download/fyxor-netmap.zip', async (_req: Request, res: Response) => {
+    try {
+      const items = await resolveBundleItems();
+      if (items.length === 0) {
+        res.status(404).json({ error: 'Bundle files not found.' });
+        return;
+      }
+
+      const files: Array<{ name: string; data: Buffer; mode: number }> = [];
+      for (const item of items) {
+        await collectBundleFiles(item, files);
+      }
+
+      const zipBuf = buildZipArchive(files);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="fyxor-netmap-latest.zip"');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(zipBuf);
+    } catch {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to package application ZIP archive.' });
+      }
+    }
   });
 
   app.use('/api/probe', (req, res, next) => {
@@ -1810,8 +1972,17 @@ export class ErrorOverlay extends BaseHTMLElement {}
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
