@@ -1,4 +1,4 @@
-export type WorkspaceView = 'topology' | 'inventory' | 'discover' | 'import';
+export type WorkspaceView = 'topology' | 'walkthrough' | 'inventory' | 'discover' | 'import';
 
 interface TopBarProps {
   activeView: WorkspaceView;
@@ -8,6 +8,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string }> = [
   { id: 'topology', label: 'Topology' },
+  { id: 'walkthrough', label: '3D Walk' },
   { id: 'inventory', label: 'Inventory' },
   { id: 'discover', label: 'Discover' },
   { id: 'import', label: 'Import' },

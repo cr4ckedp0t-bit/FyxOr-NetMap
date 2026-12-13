@@ -1,10 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { PRESET_TOPOLOGIES } from './data/presets';
 import type { LayoutMode, NetworkLink, NetworkNode, TopologyMap } from './types/network';
 import { applyTopologyLayout, resolveChipOverlaps } from './utils/layouts';
 import { TopBar, type WorkspaceView } from './components/TopBar';
 import { TopologyCanvas } from './components/TopologyCanvas';
 import { HostInspector } from './components/HostInspector';
+
+const Walkthrough3DView = lazy(() =>
+  import('./components/Walkthrough3DView').then((mod) => ({ default: mod.Walkthrough3DView }))
+);
 import { DiscoveryView } from './components/DiscoveryView';
 import { InventoryView } from './components/InventoryView';
 import { ImportView } from './components/ImportView';
@@ -386,6 +390,39 @@ export default function App() {
               />
             )}
           </>
+        )}
+
+        {activeView === 'walkthrough' && (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-slate-100 dark:bg-neutral-950 text-xs text-slate-600 dark:text-zinc-400">
+                Building 3D topology environment...
+              </div>
+            }
+          >
+            <Walkthrough3DView
+              map={activeMap}
+              maps={maps}
+              selectedNodeId={selectedNodeId}
+              isDark={isDark}
+              onSelectMap={(id) => {
+                setActiveMapId(id);
+                setSelectedNodeId(null);
+                setSelectedLinkId(null);
+                setTracedNodeIds([]);
+                setTracedLinkIds([]);
+              }}
+              onSelectNode={(id) => {
+                setSelectedLinkId(null);
+                setSelectedNodeId(id);
+              }}
+              onInspectInTopology={(id) => {
+                setSelectedLinkId(null);
+                setSelectedNodeId(id);
+                setActiveView('topology');
+              }}
+            />
+          </Suspense>
         )}
 
         {activeView === 'inventory' && (
