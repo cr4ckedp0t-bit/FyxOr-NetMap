@@ -60,6 +60,11 @@ export interface NetworkNode {
   y: number;
   lastChecked?: string;
   isPublicHost?: boolean;
+  monitorEnabled?: boolean;
+  degradedThresholdMs?: number;
+  uptimeChecks?: number;
+  uptimeSuccesses?: number;
+  lastError?: string;
 }
 
 export interface NetworkLink {
@@ -164,3 +169,56 @@ export interface LanScanResponse {
   hosts: LanDiscoveredHost[];
 }
 
+export type MonitorSeverity = 'critical' | 'warning' | 'resolved' | 'info';
+
+export interface MonitorConfig {
+  enabled: boolean;
+  intervalSec: 5 | 15 | 30 | 60;
+  defaultThresholdMs: number;
+  alertOnPortChange: boolean;
+  previewSimulation: boolean;
+}
+
+export interface MonitorEvent {
+  id: string;
+  mapId: string;
+  nodeId: string;
+  hostname: string;
+  ip: string;
+  timestamp: string;
+  severity: MonitorSeverity;
+  previousStatus: NodeStatus;
+  nextStatus: NodeStatus;
+  latencyMs: number | null;
+  message: string;
+  simulated?: boolean;
+}
+
+export interface MonitorTargetRequest {
+  id: string;
+  host: string;
+  ports?: number[];
+  degradedThresholdMs?: number;
+}
+
+export interface MonitorHostResult {
+  id: string;
+  host: string;
+  resolvedIp: string | null;
+  reachable: boolean;
+  status: NodeStatus;
+  latencyMs: number | null;
+  openPorts: number[];
+  closedPorts: number[];
+  skippedReason?: 'cloud_private_ip' | 'invalid_target' | 'dns_failed';
+  error?: string;
+  simulated?: boolean;
+}
+
+export interface MonitorCheckResponse {
+  checkedAt: string;
+  localLanScan: boolean;
+  durationMs: number;
+  source: 'server' | 'agent' | 'preview';
+  results: MonitorHostResult[];
+}

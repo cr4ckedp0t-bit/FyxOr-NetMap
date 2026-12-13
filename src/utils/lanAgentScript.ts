@@ -666,16 +666,17 @@ async function readArpNeighbors() {
 
 function probeLanPort(ip, port, timeoutMs = 260) {
   return new Promise((resolve) => {
-    const started = Date.now();
+    const started = process.hrtime.bigint();
     let settled = false;
     let banner = '';
     const socket = net.createConnection({ host: ip, port, timeout: timeoutMs });
     const finish = (open, alive) => {
       if (settled) return;
       settled = true;
-      const elapsed = Math.max(1, Date.now() - started);
+      const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+      const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
       socket.destroy();
-      resolve({ port, open, alive, latencyMs: alive ? elapsed : null, banner: banner ? banner.slice(0, 96) : undefined });
+      resolve({ port, open, alive, latencyMs: alive ? rounded : null, banner: banner ? banner.slice(0, 96) : undefined });
     };
     socket.on('connect', () => setTimeout(() => finish(true, true), 50));
     socket.on('data', (chunk) => {
@@ -683,6 +684,25 @@ function probeLanPort(ip, port, timeoutMs = 260) {
       finish(true, true);
     });
     socket.on('error', (err) => finish(false, err && err.code === 'ECONNREFUSED'));
+    socket.on('timeout', () => finish(false, false));
+  });
+}
+
+function probeMonitorPort(ip, port, timeoutMs = 600) {
+  return new Promise((resolve) => {
+    const started = process.hrtime.bigint();
+    let settled = false;
+    const socket = net.createConnection({ host: ip, port, timeout: timeoutMs });
+    const finish = (open, alive) => {
+      if (settled) return;
+      settled = true;
+      const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+      const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
+      socket.destroy();
+      resolve({ port, open, alive, latencyMs: alive ? rounded : null });
+    };
+    socket.on('connect', () => finish(true, true));
+    socket.on('error', (err) => finish(false, Boolean(err && err.code === 'ECONNREFUSED')));
     socket.on('timeout', () => finish(false, false));
   });
 }
@@ -1146,10 +1166,10 @@ const HOSTNAME_REGEX = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z
 let activeAgentScan = false;
 let requestTimestamps = [];
 
-function checkRateLimit() {
+function checkRateLimit(maxPerMin = 60) {
   const now = Date.now();
   requestTimestamps = requestTimestamps.filter((t) => now - t < 60000);
-  if (requestTimestamps.length >= 25) return false;
+  if (requestTimestamps.length >= maxPerMin) return false;
   requestTimestamps.push(now);
   return true;
 }
@@ -1202,8 +1222,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && (req.url === '/scan' || req.url === '/probe-host')) {
-      if (!checkRateLimit()) {
+    if (req.method === 'POST' && (req.url === '/scan' || req.url === '/probe-host' || req.url === '/monitor-check')) {
+      if (!checkRateLimit(req.url === '/monitor-check' ? 60 : 25)) {
         sendJson(res, 429, { error: 'Too many requests. Please wait a moment.' }, origin);
         return;
       }
@@ -1292,6 +1312,60 @@ const server = http.createServer(async (req, res) => {
           activeAgentScan = false;
         }
       }
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/monitor-check') {
+      const startedAt = Date.now();
+      const body = await readJsonBody(req);
+      const rawTargets = Array.isArray(body.targets) ? body.targets : null;
+      if (!rawTargets || rawTargets.length === 0) {
+        sendJson(res, 400, { error: 'Provide a non-empty targets array.' }, origin);
+        return;
+      }
+      const targets = rawTargets.slice(0, 64);
+      const results = new Array(targets.length);
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(12, targets.length) }, async () => {
+        while (cursor < targets.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = targets[idx] || {};
+          const id = typeof item.id === 'string' ? item.id.trim().slice(0, 96) : \`t-\${idx}\`;
+          const host = typeof item.host === 'string' ? item.host.trim().toLowerCase().slice(0, 253) : '';
+          const thresholdRaw = Number(item.degradedThresholdMs);
+          const thresholdMs = Number.isFinite(thresholdRaw) && thresholdRaw >= 5 && thresholdRaw <= 10000 ? thresholdRaw : 50;
+          const ports = parsePortSpec(item.ports, [22, 53, 80, 443, 8080], 8);
+          if (!host || host.includes('%')) {
+            results[idx] = { id, host, resolvedIp: null, reachable: false, status: 'unknown', latencyMs: null, openPorts: [], closedPorts: [], skippedReason: 'invalid_target', error: 'Invalid host.' };
+            continue;
+          }
+          try {
+            let ip = host;
+            if (net.isIP(host)) {
+              if (net.isIPv6(host) || isMetadataOrUnsafeIp(host)) throw new Error('Target IP is reserved or unsafe.');
+            } else {
+              if (!HOSTNAME_REGEX.test(host)) throw new Error('Invalid hostname.');
+              const addrs = await dns.lookup(host, { all: true, verbatim: true });
+              const v4 = addrs && addrs.find((a) => net.isIPv4(a.address) && !isMetadataOrUnsafeIp(a.address));
+              if (!v4) throw new Error('Hostname could not be resolved.');
+              ip = v4.address;
+            }
+            const checks = await Promise.all(ports.map((p) => probeMonitorPort(ip, p, 600)));
+            const openPorts = checks.filter((c) => c.open).map((c) => c.port).sort((a, b) => a - b);
+            const closedPorts = checks.filter((c) => !c.open).map((c) => c.port).sort((a, b) => a - b);
+            const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
+            const reachable = alive.length > 0;
+            const latencyMs = reachable ? Math.round(Math.min(...alive.map((c) => c.latencyMs)) * 10) / 10 : null;
+            const status = !reachable ? 'down' : latencyMs !== null && latencyMs > thresholdMs ? 'degraded' : 'up';
+            results[idx] = { id, host, resolvedIp: ip, reachable, status, latencyMs, openPorts, closedPorts };
+          } catch (err) {
+            results[idx] = { id, host, resolvedIp: null, reachable: false, status: 'down', latencyMs: null, openPorts: [], closedPorts: [], skippedReason: 'invalid_target', error: err instanceof Error ? err.message : 'Check failed' };
+          }
+        }
+      });
+      await Promise.all(workers);
+      sendJson(res, 200, { checkedAt: new Date().toISOString(), localLanScan: true, durationMs: Date.now() - startedAt, source: 'agent', results }, origin);
       return;
     }
 

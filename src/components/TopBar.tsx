@@ -1,20 +1,29 @@
-export type WorkspaceView = 'topology' | 'walkthrough' | 'inventory' | 'discover' | 'import';
+export type WorkspaceView = 'topology' | 'walkthrough' | 'monitor' | 'inventory' | 'discover' | 'import';
 
 interface TopBarProps {
   activeView: WorkspaceView;
   onSelectView: (view: WorkspaceView) => void;
   onOpenExport: () => void;
+  monitoringEnabled?: boolean;
+  monitorIssueCount?: number;
 }
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string }> = [
   { id: 'topology', label: 'Topology' },
   { id: 'walkthrough', label: '3D Walk' },
+  { id: 'monitor', label: 'Monitor' },
   { id: 'inventory', label: 'Inventory' },
   { id: 'discover', label: 'Discover' },
   { id: 'import', label: 'Import' },
 ];
 
-export function TopBar({ activeView, onSelectView, onOpenExport }: TopBarProps) {
+export function TopBar({
+  activeView,
+  onSelectView,
+  onOpenExport,
+  monitoringEnabled = false,
+  monitorIssueCount = 0,
+}: TopBarProps) {
   return (
     <header className="h-14 shrink-0 border-b border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 px-6 flex items-center justify-between gap-8">
       <button
@@ -40,6 +49,16 @@ export function TopBar({ activeView, onSelectView, onOpenExport }: TopBarProps) 
               }`}
             >
               {item.label}
+              {item.id === 'monitor' && monitorIssueCount > 0 && (
+                <span className="ml-1.5 font-mono text-xs tabular-nums text-amber-600 dark:text-amber-400">
+                  ({monitorIssueCount})
+                </span>
+              )}
+              {item.id === 'monitor' && monitorIssueCount === 0 && monitoringEnabled && (
+                <span className="ml-1.5 font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+                  On
+                </span>
+              )}
             </button>
           );
         })}

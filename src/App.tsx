@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { PRESET_TOPOLOGIES } from './data/presets';
 import type { LayoutMode, NetworkLink, NetworkNode, TopologyMap } from './types/network';
 import { applyTopologyLayout, resolveChipOverlaps } from './utils/layouts';
@@ -9,12 +9,14 @@ import { HostInspector } from './components/HostInspector';
 const Walkthrough3DView = lazy(() =>
   import('./components/Walkthrough3DView').then((mod) => ({ default: mod.Walkthrough3DView }))
 );
+import { MonitorView } from './components/MonitorView';
 import { DiscoveryView } from './components/DiscoveryView';
 import { InventoryView } from './components/InventoryView';
 import { ImportView } from './components/ImportView';
 import { AddHostModal, ExportModal } from './components/Modals';
 import { OfflineBanner } from './components/PWAInstallButton';
 
+import { useNetworkMonitor } from './hooks/useNetworkMonitor';
 import { sanitizeImportedTopology } from './utils/parsers';
 
 const STORAGE_KEY = 'fyxor_netmap_workspace_v2';
@@ -105,6 +107,32 @@ export default function App() {
   const activeMap = useMemo(
     () => maps.find((m) => m.id === activeMapId) ?? maps[0],
     [maps, activeMapId]
+  );
+
+  const handleUpdateNodesBatch = useCallback(
+    (mapId: string, updater: (node: NetworkNode) => NetworkNode) => {
+      setMaps((prev) =>
+        prev.map((m) =>
+          m.id === mapId
+            ? { ...m, nodes: m.nodes.map(updater), updatedAt: new Date().toISOString() }
+            : m
+        )
+      );
+    },
+    []
+  );
+
+  const monitor = useNetworkMonitor({
+    activeMap,
+    onUpdateNodesBatch: handleUpdateNodesBatch,
+  });
+
+  const monitorIssueCount = useMemo(
+    () =>
+      activeMap.nodes.filter(
+        (n) => n.monitorEnabled !== false && (n.status === 'degraded' || n.status === 'down')
+      ).length,
+    [activeMap.nodes]
   );
 
   const selectedNode = useMemo(
@@ -333,6 +361,8 @@ export default function App() {
         activeView={activeView}
         onSelectView={setActiveView}
         onOpenExport={() => setShowExport(true)}
+        monitoringEnabled={monitor.config.enabled}
+        monitorIssueCount={monitorIssueCount}
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
@@ -375,6 +405,9 @@ export default function App() {
                 link={selectedLink}
                 allNodes={activeMap.nodes}
                 allLinks={activeMap.links}
+                defaultThresholdMs={monitor.config.defaultThresholdMs}
+                checkingMonitor={monitor.checking}
+                onRunMonitorCheck={(id) => void monitor.checkSingleNode(id)}
                 onClose={() => {
                   setSelectedNodeId(null);
                   setSelectedLinkId(null);
@@ -433,6 +466,9 @@ export default function App() {
                 link={null}
                 allNodes={activeMap.nodes}
                 allLinks={activeMap.links}
+                defaultThresholdMs={monitor.config.defaultThresholdMs}
+                checkingMonitor={monitor.checking}
+                onRunMonitorCheck={(id) => void monitor.checkSingleNode(id)}
                 onClose={() => setWalkthroughInspectorOpen(false)}
                 onUpdateNode={handleUpdateNode}
                 onDeleteNode={(id) => {
@@ -453,6 +489,31 @@ export default function App() {
               />
             )}
           </>
+        )}
+
+        {activeView === 'monitor' && (
+          <MonitorView
+            map={activeMap}
+            config={monitor.config}
+            events={monitor.events}
+            checking={monitor.checking}
+            checkingNodeIds={monitor.checkingNodeIds}
+            lastSweepAt={monitor.lastSweepAt}
+            lastSweepDurationMs={monitor.lastSweepDurationMs}
+            probeCapability={monitor.probeCapability}
+            sweepNotice={monitor.sweepNotice}
+            onUpdateConfig={monitor.setConfig}
+            onRunSweep={() => void monitor.runMonitorSweep()}
+            onCheckSingleNode={(id) => void monitor.checkSingleNode(id)}
+            onUpdateNode={handleUpdateNode}
+            onClearEvents={monitor.clearEvents}
+            onInspectNode={(id) => {
+              setSelectedNodeId(id);
+              setSelectedLinkId(null);
+              setActiveView('topology');
+            }}
+            onJumpToDiscover={() => setActiveView('discover')}
+          />
         )}
 
         {activeView === 'inventory' && (

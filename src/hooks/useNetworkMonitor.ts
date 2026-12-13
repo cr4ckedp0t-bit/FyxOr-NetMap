@@ -1,0 +1,505 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  CapabilitiesResponse,
+  MonitorCheckResponse,
+  MonitorConfig,
+  MonitorEvent,
+  MonitorHostResult,
+  MonitorTargetRequest,
+  NetworkNode,
+  NodeStatus,
+  TopologyMap,
+} from '../types/network';
+import { LOCAL_AGENT_URL } from '../utils/lanAgentScript';
+
+const MONITOR_CONFIG_KEY = 'fyxor_netmap_monitor_config_v1';
+const MONITOR_EVENTS_KEY = 'fyxor_netmap_monitor_events_v1';
+
+export type ProbeCapabilityMode = 'checking' | 'local-server' | 'local-agent' | 'cloud-only';
+
+const DEFAULT_CONFIG: MonitorConfig = {
+  enabled: false,
+  intervalSec: 15,
+  defaultThresholdMs: 50,
+  alertOnPortChange: true,
+  previewSimulation: false,
+};
+
+function loadConfig(): MonitorConfig {
+  try {
+    const raw = localStorage.getItem(MONITOR_CONFIG_KEY);
+    if (!raw) return DEFAULT_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<MonitorConfig>;
+    const interval =
+      parsed.intervalSec === 5 ||
+      parsed.intervalSec === 15 ||
+      parsed.intervalSec === 30 ||
+      parsed.intervalSec === 60
+        ? parsed.intervalSec
+        : 15;
+    const threshold =
+      typeof parsed.defaultThresholdMs === 'number' &&
+      Number.isFinite(parsed.defaultThresholdMs) &&
+      parsed.defaultThresholdMs >= 5 &&
+      parsed.defaultThresholdMs <= 10000
+        ? Math.round(parsed.defaultThresholdMs)
+        : 50;
+    return {
+      enabled: Boolean(parsed.enabled),
+      intervalSec: interval,
+      defaultThresholdMs: threshold,
+      alertOnPortChange: parsed.alertOnPortChange !== false,
+      previewSimulation: Boolean(parsed.previewSimulation),
+    };
+  } catch {
+    return DEFAULT_CONFIG;
+  }
+}
+
+function loadEvents(): MonitorEvent[] {
+  try {
+    const raw = localStorage.getItem(MONITOR_EVENTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 200) as MonitorEvent[];
+  } catch {
+    return [];
+  }
+}
+
+export function isPrivateOrLocalTarget(host: string): boolean {
+  const clean = host.trim().toLowerCase();
+  if (!clean) return true;
+  if (
+    clean === 'localhost' ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal') ||
+    clean.endsWith('.lan') ||
+    !clean.includes('.')
+  ) {
+    return true;
+  }
+  if (/^(10\.|127\.|192\.168\.|169\.254\.|0\.)/.test(clean)) return true;
+  const m = clean.match(/^172\.(\d+)\./);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  return false;
+}
+
+function simulatePreviewProbe(node: NetworkNode, thresholdMs: number): MonitorHostResult {
+  const ports = node.services.map((s) => s.port).slice(0, 8);
+  const openPorts = node.services.filter((s) => s.state === 'open').map((s) => s.port);
+  const roll = Math.random();
+
+  let status: NodeStatus = node.status === 'unknown' ? 'up' : node.status;
+  if (node.status === 'down') {
+    status = roll < 0.15 ? 'up' : 'down';
+  } else if (node.status === 'degraded') {
+    status = roll < 0.25 ? 'up' : roll > 0.9 ? 'down' : 'degraded';
+  } else {
+    if (roll > 0.97) status = 'down';
+    else if (roll > 0.91) status = 'degraded';
+    else status = 'up';
+  }
+
+  let latencyMs: number | null = null;
+  if (status === 'up') {
+    const baseline =
+      typeof node.latencyMs === 'number' && node.latencyMs > 0 && node.latencyMs < thresholdMs
+        ? node.latencyMs
+        : 1.4;
+    const jitter = (Math.random() - 0.45) * Math.max(0.6, baseline * 0.4);
+    latencyMs = Math.max(0.2, Math.round((baseline + jitter) * 10) / 10);
+    if (latencyMs > thresholdMs) {
+      latencyMs = Math.max(0.3, Math.round(thresholdMs * 0.4 * 10) / 10);
+    }
+  } else if (status === 'degraded') {
+    latencyMs = Math.round((thresholdMs + 8 + Math.random() * 65) * 10) / 10;
+  }
+
+  return {
+    id: node.id,
+    host: node.ip || node.hostname,
+    resolvedIp: node.ip || null,
+    reachable: status !== 'down',
+    status,
+    latencyMs,
+    openPorts: status === 'down' ? [] : openPorts,
+    closedPorts: status === 'down' ? ports : [],
+    simulated: true,
+  };
+}
+
+interface UseNetworkMonitorOptions {
+  activeMap: TopologyMap;
+  onUpdateNodesBatch: (mapId: string, updater: (node: NetworkNode) => NetworkNode) => void;
+}
+
+export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkMonitorOptions) {
+  const [config, setConfig] = useState<MonitorConfig>(loadConfig);
+  const [events, setEvents] = useState<MonitorEvent[]>(loadEvents);
+  const [checking, setChecking] = useState(false);
+  const [checkingNodeIds, setCheckingNodeIds] = useState<string[]>([]);
+  const [lastSweepAt, setLastSweepAt] = useState<string | null>(null);
+  const [lastSweepDurationMs, setLastSweepDurationMs] = useState<number | null>(null);
+  const [probeCapability, setProbeCapability] = useState<ProbeCapabilityMode>('checking');
+  const [sweepNotice, setSweepNotice] = useState<string | null>(null);
+
+  const activeMapRef = useRef(activeMap);
+  activeMapRef.current = activeMap;
+
+  const configRef = useRef(config);
+  configRef.current = config;
+
+  const onUpdateNodesBatchRef = useRef(onUpdateNodesBatch);
+  onUpdateNodesBatchRef.current = onUpdateNodesBatch;
+
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MONITOR_CONFIG_KEY, JSON.stringify(config));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [config]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MONITOR_EVENTS_KEY, JSON.stringify(events.slice(0, 200)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [events]);
+
+  const refreshCapabilities = useCallback(async (): Promise<ProbeCapabilityMode> => {
+    try {
+      const capRes = await fetch('/api/capabilities');
+      if (capRes.ok) {
+        const cap = (await capRes.json()) as CapabilitiesResponse;
+        if (cap.localLanScan) {
+          setProbeCapability('local-server');
+          return 'local-server';
+        }
+      }
+    } catch {
+      // Fall back to agent check
+    }
+
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 800);
+      const agentRes = await fetch(`${LOCAL_AGENT_URL}/health`, { signal: ctrl.signal });
+      clearTimeout(t);
+      if (agentRes.ok) {
+        setProbeCapability('local-agent');
+        return 'local-agent';
+      }
+    } catch {
+      // Local agent not running
+    }
+
+    setProbeCapability('cloud-only');
+    return 'cloud-only';
+  }, []);
+
+  useEffect(() => {
+    void refreshCapabilities();
+  }, [refreshCapabilities]);
+
+  const applyResults = useCallback(
+    (mapSnapshot: TopologyMap, results: MonitorHostResult[], checkedAt: string) => {
+      const resultById = new Map(results.map((r) => [r.id, r]));
+      const cfg = configRef.current;
+      const newEvents: MonitorEvent[] = [];
+      let cloudPrivateCount = 0;
+
+      onUpdateNodesBatchRef.current(mapSnapshot.id, (node) => {
+        const res = resultById.get(node.id);
+        if (!res) return node;
+
+        if (res.skippedReason === 'cloud_private_ip') {
+          cloudPrivateCount += 1;
+          return {
+            ...node,
+            lastChecked: checkedAt,
+            lastError: 'Local LAN unreachable from cloud preview (start Local Scanner Agent or enable Preview Demo)',
+          };
+        }
+
+        const prevStatus = node.status;
+        const nextStatus = res.status;
+        const prevChecks = node.uptimeChecks ?? 0;
+        const prevSuccesses = node.uptimeSuccesses ?? 0;
+        const nextChecks = prevChecks + 1;
+        const nextSuccesses = prevSuccesses + (res.reachable ? 1 : 0);
+
+        const nextHistory =
+          res.latencyMs !== null
+            ? [...(node.latencyHistory ?? []), res.latencyMs].slice(-24)
+            : node.latencyHistory;
+
+        // Detect service port transitions on monitored ports
+        const openSet = new Set(res.openPorts);
+        const closedSet = new Set(res.closedPorts);
+        const updatedServices = node.services.map((svc) => {
+          if (openSet.has(svc.port)) return { ...svc, state: 'open' as const };
+          if (closedSet.has(svc.port) && res.reachable) return { ...svc, state: 'closed' as const };
+          return svc;
+        });
+
+        const newlyClosedPorts = node.services
+          .filter((s) => s.state === 'open' && closedSet.has(s.port) && res.reachable)
+          .map((s) => s.port);
+        const newlyOpenedPorts = node.services
+          .filter((s) => s.state !== 'open' && openSet.has(s.port))
+          .map((s) => s.port);
+
+        if (prevStatus !== nextStatus && prevStatus !== 'unknown') {
+          const threshold = node.degradedThresholdMs ?? cfg.defaultThresholdMs;
+          const severity =
+            nextStatus === 'down'
+              ? 'critical'
+              : nextStatus === 'degraded'
+                ? 'warning'
+                : 'resolved';
+          const message =
+            nextStatus === 'down'
+              ? `Host stopped responding on monitored TCP ports (${res.error || 'timeout'})`
+              : nextStatus === 'degraded'
+                ? `Latency elevated to ${res.latencyMs ?? '?'} ms (threshold ${threshold} ms)`
+                : `Recovered — responding at ${res.latencyMs ?? '?'} ms`;
+
+          newEvents.push({
+            id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            mapId: mapSnapshot.id,
+            nodeId: node.id,
+            hostname: node.hostname,
+            ip: node.ip,
+            timestamp: checkedAt,
+            severity,
+            previousStatus: prevStatus,
+            nextStatus,
+            latencyMs: res.latencyMs,
+            message,
+            simulated: res.simulated,
+          });
+        } else if (prevStatus === 'unknown' && (nextStatus === 'down' || nextStatus === 'degraded')) {
+          newEvents.push({
+            id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            mapId: mapSnapshot.id,
+            nodeId: node.id,
+            hostname: node.hostname,
+            ip: node.ip,
+            timestamp: checkedAt,
+            severity: nextStatus === 'down' ? 'critical' : 'warning',
+            previousStatus: prevStatus,
+            nextStatus,
+            latencyMs: res.latencyMs,
+            message:
+              nextStatus === 'down'
+                ? 'Initial check failed: host unreachable'
+                : `Initial check degraded (${res.latencyMs ?? '?'} ms)`,
+            simulated: res.simulated,
+          });
+        }
+
+        if (cfg.alertOnPortChange && (newlyClosedPorts.length > 0 || newlyOpenedPorts.length > 0)) {
+          const parts: string[] = [];
+          if (newlyClosedPorts.length > 0) parts.push(`closed ${newlyClosedPorts.join(', ')}`);
+          if (newlyOpenedPorts.length > 0) parts.push(`opened ${newlyOpenedPorts.join(', ')}`);
+          newEvents.push({
+            id: `evt-port-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            mapId: mapSnapshot.id,
+            nodeId: node.id,
+            hostname: node.hostname,
+            ip: node.ip,
+            timestamp: checkedAt,
+            severity: newlyClosedPorts.length > 0 ? 'warning' : 'info',
+            previousStatus: prevStatus,
+            nextStatus,
+            latencyMs: res.latencyMs,
+            message: `Port state changed: ${parts.join(' · ')}`,
+            simulated: res.simulated,
+          });
+        }
+
+        return {
+          ...node,
+          status: nextStatus,
+          latencyMs: res.reachable ? res.latencyMs : null,
+          latencyHistory: nextHistory,
+          services: updatedServices,
+          lastChecked: checkedAt,
+          uptimeChecks: nextChecks,
+          uptimeSuccesses: nextSuccesses,
+          lastError: res.reachable ? undefined : res.error || 'No monitored ports responded',
+        };
+      });
+
+      if (newEvents.length > 0) {
+        setEvents((prev) => [...newEvents, ...prev].slice(0, 200));
+      }
+
+      if (cloudPrivateCount > 0) {
+        setSweepNotice(
+          `${cloudPrivateCount} private RFC1918 host${cloudPrivateCount === 1 ? '' : 's'} cannot be reached from the cloud server. Run the Local Scanner Agent in Discover or enable Preview Demo.`
+        );
+      } else {
+        setSweepNotice(null);
+      }
+    },
+    []
+  );
+
+  const runMonitorSweep = useCallback(
+    async (targetNodeIds?: string[]) => {
+      if (inFlightRef.current) return;
+      const mapSnapshot = activeMapRef.current;
+      const cfg = configRef.current;
+
+      const selectedNodes = targetNodeIds
+        ? mapSnapshot.nodes.filter((n) => targetNodeIds.includes(n.id))
+        : mapSnapshot.nodes.filter((n) => n.monitorEnabled !== false);
+
+      if (selectedNodes.length === 0) return;
+
+      inFlightRef.current = true;
+      setChecking(true);
+      setCheckingNodeIds(selectedNodes.map((n) => n.id));
+      const started = performance.now();
+
+      try {
+        const cap = await refreshCapabilities();
+        const serverTargets: MonitorTargetRequest[] = [];
+        const agentTargets: MonitorTargetRequest[] = [];
+        const previewResults: MonitorHostResult[] = [];
+
+        for (const node of selectedNodes.slice(0, 64)) {
+          const targetHost = (node.ip || node.hostname || '').trim();
+          const ports =
+            node.services.length > 0
+              ? node.services.map((s) => s.port).slice(0, 8)
+              : [22, 53, 80, 443, 8080];
+          const thresholdMs = node.degradedThresholdMs ?? cfg.defaultThresholdMs;
+          const reqItem: MonitorTargetRequest = {
+            id: node.id,
+            host: targetHost,
+            ports,
+            degradedThresholdMs: thresholdMs,
+          };
+
+          const isLocal = !node.isPublicHost && isPrivateOrLocalTarget(targetHost);
+          if (cap === 'local-server') {
+            serverTargets.push(reqItem);
+          } else if (cap === 'local-agent' && isLocal) {
+            agentTargets.push(reqItem);
+          } else if (cap === 'cloud-only' && isLocal && cfg.previewSimulation) {
+            previewResults.push(simulatePreviewProbe(node, thresholdMs));
+          } else {
+            serverTargets.push(reqItem);
+          }
+        }
+
+        const collectedResults: MonitorHostResult[] = [...previewResults];
+        let checkedAt = new Date().toISOString();
+
+        const requests: Array<Promise<void>> = [];
+
+        if (serverTargets.length > 0) {
+          requests.push(
+            (async () => {
+              const res = await fetch('/api/monitor/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ targets: serverTargets }),
+              });
+              if (res.ok) {
+                const data = (await res.json()) as MonitorCheckResponse;
+                checkedAt = data.checkedAt || checkedAt;
+                collectedResults.push(...data.results);
+              } else {
+                const err = (await res.json().catch(() => ({}))) as { error?: string };
+                setSweepNotice(err.error ?? 'Monitor check returned an error.');
+              }
+            })()
+          );
+        }
+
+        if (agentTargets.length > 0) {
+          requests.push(
+            (async () => {
+              const res = await fetch(`${LOCAL_AGENT_URL}/monitor-check`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ targets: agentTargets }),
+              });
+              if (res.ok) {
+                const data = (await res.json()) as MonitorCheckResponse;
+                checkedAt = data.checkedAt || checkedAt;
+                collectedResults.push(...data.results);
+              } else {
+                const err = (await res.json().catch(() => ({}))) as { error?: string };
+                setSweepNotice(err.error ?? 'Local Scanner Agent monitor check failed.');
+              }
+            })()
+          );
+        }
+
+        await Promise.all(requests);
+
+        if (collectedResults.length > 0) {
+          applyResults(mapSnapshot, collectedResults, checkedAt);
+          setLastSweepAt(checkedAt);
+          setLastSweepDurationMs(Math.round(performance.now() - started));
+        }
+      } catch {
+        setSweepNotice('Network error during monitor poll.');
+      } finally {
+        inFlightRef.current = false;
+        setChecking(false);
+        setCheckingNodeIds([]);
+      }
+    },
+    [applyResults, refreshCapabilities]
+  );
+
+  // Active background polling interval (continues across Topology, 3D Walk, Inventory, Monitor)
+  useEffect(() => {
+    if (!config.enabled || activeMap.nodes.length === 0) return;
+
+    void runMonitorSweep();
+    const timer = window.setInterval(() => {
+      void runMonitorSweep();
+    }, config.intervalSec * 1000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [config.enabled, config.intervalSec, activeMap.id, activeMap.nodes.length > 0, runMonitorSweep]);
+
+  const checkSingleNode = useCallback(
+    (nodeId: string) => runMonitorSweep([nodeId]),
+    [runMonitorSweep]
+  );
+
+  const clearEvents = useCallback(() => {
+    setEvents([]);
+  }, []);
+
+  return {
+    config,
+    setConfig,
+    events,
+    clearEvents,
+    checking,
+    checkingNodeIds,
+    lastSweepAt,
+    lastSweepDurationMs,
+    probeCapability,
+    sweepNotice,
+    runMonitorSweep,
+    checkSingleNode,
+    refreshCapabilities,
+  };
+}

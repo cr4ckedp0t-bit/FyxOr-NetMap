@@ -165,8 +165,26 @@ export function sanitizeImportedTopology(
     const latencyHistory = Array.isArray(item.latencyHistory)
       ? item.latencyHistory
           .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0)
-          .slice(-16)
+          .slice(-24)
       : undefined;
+
+    const degradedThresholdMs =
+      typeof item.degradedThresholdMs === 'number' &&
+      Number.isFinite(item.degradedThresholdMs) &&
+      item.degradedThresholdMs >= 5 &&
+      item.degradedThresholdMs <= 10000
+        ? Math.round(item.degradedThresholdMs)
+        : undefined;
+
+    const uptimeChecks =
+      typeof item.uptimeChecks === 'number' && Number.isInteger(item.uptimeChecks) && item.uptimeChecks >= 0
+        ? item.uptimeChecks
+        : undefined;
+
+    const uptimeSuccesses =
+      typeof item.uptimeSuccesses === 'number' && Number.isInteger(item.uptimeSuccesses) && item.uptimeSuccesses >= 0
+        ? Math.min(item.uptimeSuccesses, uptimeChecks ?? item.uptimeSuccesses)
+        : undefined;
 
     nodes.push({
       id,
@@ -185,6 +203,11 @@ export function sanitizeImportedTopology(
       services,
       notes: cleanText(item.notes, 512) || undefined,
       isPublicHost: typeof item.isPublicHost === 'boolean' ? item.isPublicHost : undefined,
+      monitorEnabled: typeof item.monitorEnabled === 'boolean' ? item.monitorEnabled : undefined,
+      degradedThresholdMs,
+      uptimeChecks,
+      uptimeSuccesses,
+      lastError: cleanText(item.lastError, 160) || undefined,
       x: clampCoord(item.x, 200 + (idx % 5) * 180),
       y: clampCoord(item.y, 160 + Math.floor(idx / 5) * 140),
       lastChecked: cleanText(item.lastChecked, 48) || undefined,

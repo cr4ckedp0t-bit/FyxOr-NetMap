@@ -24,6 +24,9 @@ interface HostInspectorProps {
   link: NetworkLink | null;
   allNodes: NetworkNode[];
   allLinks: NetworkLink[];
+  defaultThresholdMs?: number;
+  checkingMonitor?: boolean;
+  onRunMonitorCheck?: (nodeId: string) => void;
   onClose: () => void;
   onUpdateNode: (node: NetworkNode) => void;
   onDeleteNode: (nodeId: string) => void;
@@ -45,6 +48,9 @@ export function HostInspector({
   link,
   allNodes,
   allLinks,
+  defaultThresholdMs = 50,
+  checkingMonitor = false,
+  onRunMonitorCheck,
   onClose,
   onUpdateNode,
   onDeleteNode,
@@ -200,7 +206,7 @@ export function HostInspector({
     } else if (isPrivateOnly && !hasLocalServer) {
       await new Promise((r) => setTimeout(r, 350));
       const simulatedRtt = node.status === 'down' ? null : Math.round((0.5 + Math.random() * 4.5) * 10) / 10;
-      const nextHistory = simulatedRtt !== null ? [...(node.latencyHistory ?? []), simulatedRtt].slice(-8) : node.latencyHistory;
+      const nextHistory = simulatedRtt !== null ? [...(node.latencyHistory ?? []), simulatedRtt].slice(-24) : node.latencyHistory;
       onUpdateNode({
         ...node,
         latencyMs: simulatedRtt,
@@ -275,7 +281,7 @@ export function HostInspector({
       const nextStatus: NodeStatus = data.reachable ? 'up' : 'down';
       const nextHistory =
         data.avgLatencyMs !== null
-          ? [...(node.latencyHistory ?? []), data.avgLatencyMs].slice(-8)
+          ? [...(node.latencyHistory ?? []), data.avgLatencyMs].slice(-24)
           : node.latencyHistory;
 
       const openPortSet = new Set(updatedServices.filter((s) => s.state === 'open').map((s) => s.port));
@@ -444,6 +450,124 @@ export function HostInspector({
           {probeNotice}
         </div>
       )}
+
+      {/* Continuous Monitoring & Telemetry */}
+      <div className="px-5 py-3.5 border-b border-slate-200 dark:border-neutral-800 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+            Monitoring &amp; RTT History
+          </h3>
+          {onRunMonitorCheck && (
+            <button
+              type="button"
+              onClick={() => onRunMonitorCheck(node.id)}
+              disabled={checkingMonitor}
+              className="h-6 px-2 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-50 text-[11px] font-medium text-slate-700 dark:text-zinc-200 cursor-pointer"
+            >
+              {checkingMonitor ? 'Checking...' : 'Check Now'}
+            </button>
+          )}
+        </div>
+
+        {(node.latencyHistory?.length ?? 0) > 0 && (() => {
+          const pts = (node.latencyHistory ?? []).slice(-24);
+          const width = 320;
+          const height = 34;
+          const pad = 3;
+          const maxV = Math.max(...pts, 5);
+          const minV = Math.min(...pts, 0);
+          const span = Math.max(1, maxV - minV);
+          const polyPts = pts
+            .map((v, i) => {
+              const x = pts.length === 1 ? width / 2 : (i / (pts.length - 1)) * (width - 8) + 4;
+              const y = height - pad - ((v - minV) / span) * (height - pad * 2);
+              return `${x.toFixed(1)},${y.toFixed(1)}`;
+            })
+            .join(' ');
+          return (
+            <div className="rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900/60 px-2.5 py-2">
+              <svg
+                viewBox={`0 0 ${width} ${height}`}
+                className="w-full h-8 overflow-visible"
+                aria-label="Recent RTT sparkline"
+              >
+                {pts.length > 1 && (
+                  <polyline
+                    fill="none"
+                    strokeWidth={1.6}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className={
+                      node.status === 'down'
+                        ? 'stroke-red-500'
+                        : node.status === 'degraded'
+                          ? 'stroke-amber-500'
+                          : 'stroke-cyan-500'
+                    }
+                    points={polyPts}
+                  />
+                )}
+              </svg>
+              <div className="mt-1 flex items-center justify-between font-mono tabular-nums text-[10px] text-slate-500 dark:text-zinc-400">
+                <span>
+                  {pts.length} sample{pts.length === 1 ? '' : 's'} · min {Math.min(...pts)} ms · max{' '}
+                  {Math.max(...pts)} ms
+                </span>
+                <span>
+                  {(node.uptimeChecks ?? 0) > 0
+                    ? `${Math.round(((node.uptimeSuccesses ?? 0) / (node.uptimeChecks ?? 1)) * 1000) / 10}% up`
+                    : 'No sweeps yet'}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
+
+        {node.lastError && (
+          <p className="text-[11px] text-amber-700 dark:text-amber-400">
+            {node.lastError}
+          </p>
+        )}
+
+        <div className="flex items-center justify-between gap-3 pt-0.5">
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={node.monitorEnabled !== false}
+              onChange={(e) =>
+                onUpdateNode({ ...node, monitorEnabled: e.target.checked })
+              }
+              className="accent-cyan-500 cursor-pointer"
+            />
+            <span>Include in polling</span>
+          </label>
+
+          <label className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">
+            <span>Warn ms</span>
+            <input
+              type="number"
+              min={5}
+              max={10000}
+              value={node.degradedThresholdMs ?? ''}
+              placeholder={String(defaultThresholdMs)}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  onUpdateNode({ ...node, degradedThresholdMs: undefined });
+                  return;
+                }
+                const num = Number(raw);
+                if (!Number.isFinite(num)) return;
+                onUpdateNode({
+                  ...node,
+                  degradedThresholdMs: Math.max(5, Math.min(10000, Math.round(num))),
+                });
+              }}
+              className="w-16 h-7 px-2 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono tabular-nums text-xs text-slate-900 dark:text-zinc-100"
+            />
+          </label>
+        </div>
+      </div>
 
       {/* Identity & Network Properties */}
       <div className="p-5 space-y-4 border-b border-slate-200 dark:border-neutral-800">

@@ -1356,24 +1356,75 @@ function isAllowedApiOrigin(originHeader: string | undefined, reqHostHeader: str
 }
 
 const probeRateBuckets = new Map<string, number[]>();
+const monitorRateBuckets = new Map<string, number[]>();
 const PROBE_RATE_WINDOW_MS = 60_000;
 const PROBE_RATE_MAX = 30;
+const MONITOR_RATE_MAX = 60;
 let activeHeavyScanCount = 0;
+let activeMonitorSweepCount = 0;
 
-function checkProbeRateLimit(req: Request): boolean {
+function checkBucketRateLimit(
+  buckets: Map<string, number[]>,
+  req: Request,
+  maxRequests: number
+): boolean {
   const clientKey = req.socket.remoteAddress ?? 'local';
   const now = Date.now();
-  const prev = (probeRateBuckets.get(clientKey) ?? []).filter((ts) => now - ts < PROBE_RATE_WINDOW_MS);
-  if (prev.length >= PROBE_RATE_MAX) {
-    probeRateBuckets.set(clientKey, prev);
+  const prev = (buckets.get(clientKey) ?? []).filter((ts) => now - ts < PROBE_RATE_WINDOW_MS);
+  if (prev.length >= maxRequests) {
+    buckets.set(clientKey, prev);
     return false;
   }
   prev.push(now);
-  probeRateBuckets.set(clientKey, prev);
-  if (probeRateBuckets.size > 512) {
-    probeRateBuckets.clear();
+  buckets.set(clientKey, prev);
+  if (buckets.size > 512) {
+    buckets.clear();
   }
   return true;
+}
+
+function checkProbeRateLimit(req: Request): boolean {
+  return checkBucketRateLimit(probeRateBuckets, req, PROBE_RATE_MAX);
+}
+
+function checkMonitorRateLimit(req: Request): boolean {
+  return checkBucketRateLimit(monitorRateBuckets, req, MONITOR_RATE_MAX);
+}
+
+function probeMonitorPort(
+  ip: string,
+  port: number,
+  timeoutMs: number
+): Promise<{ port: number; open: boolean; alive: boolean; latencyMs: number | null }> {
+  return new Promise((resolve) => {
+    const started = process.hrtime.bigint();
+    let settled = false;
+    const socket = net.createConnection({ host: ip, port, timeout: timeoutMs });
+
+    const finish = (open: boolean, alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+      const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
+      socket.destroy();
+      resolve({
+        port,
+        open,
+        alive,
+        latencyMs: alive ? rounded : null,
+      });
+    };
+
+    socket.on('connect', () => finish(true, true));
+    socket.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ECONNREFUSED') {
+        finish(false, true);
+      } else {
+        finish(false, false);
+      }
+    });
+    socket.on('timeout', () => finish(false, false));
+  });
 }
 
 async function createServer() {
@@ -1415,7 +1466,7 @@ async function createServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, version: '2.1.0', features: ['3d-walk', 'glb-export'] });
+    res.json({ ok: true, version: '2.2.0', features: ['3d-walk', 'glb-export', 'monitoring'] });
   });
 
   app.get('/api/capabilities', (req: Request, res: Response) => {
@@ -1876,6 +1927,142 @@ async function createServer() {
       if (acquiredHeavySlot) {
         activeHeavyScanCount = Math.max(0, activeHeavyScanCount - 1);
       }
+    }
+  });
+
+  app.post('/api/monitor/check', async (req: Request, res: Response) => {
+    if (!checkMonitorRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Monitor polling rate limit reached. Increase poll interval.' });
+      return;
+    }
+    if (activeMonitorSweepCount >= 2) {
+      res.status(429).json({ error: 'Monitor sweep already in progress.' });
+      return;
+    }
+
+    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : null;
+    if (!rawTargets || rawTargets.length === 0) {
+      res.status(400).json({ error: 'Provide a non-empty targets array to monitor.' });
+      return;
+    }
+
+    const allowLocal = isLocalScanPermitted(req);
+    const startedAt = Date.now();
+    const targets = rawTargets.slice(0, 64);
+    activeMonitorSweepCount += 1;
+
+    try {
+      const results = new Array<{
+        id: string;
+        host: string;
+        resolvedIp: string | null;
+        reachable: boolean;
+        status: 'up' | 'degraded' | 'down' | 'unknown';
+        latencyMs: number | null;
+        openPorts: number[];
+        closedPorts: number[];
+        skippedReason?: 'cloud_private_ip' | 'invalid_target' | 'dns_failed';
+        error?: string;
+      }>(targets.length);
+
+      let cursor = 0;
+      const workerCount = Math.min(12, targets.length);
+      const timeoutMs = allowLocal ? 650 : 1200;
+
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < targets.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = targets[idx] as Record<string, unknown> | null;
+          const id = typeof item?.id === 'string' ? item.id.trim().slice(0, 96) : `t-${idx}`;
+          const host = typeof item?.host === 'string' ? item.host.trim().slice(0, 253) : '';
+          const thresholdRaw = Number(item?.degradedThresholdMs);
+          const thresholdMs =
+            Number.isFinite(thresholdRaw) && thresholdRaw >= 5 && thresholdRaw <= 10000
+              ? thresholdRaw
+              : 50;
+          const ports = parsePortSpec(item?.ports, [22, 53, 80, 443, 8080], 8);
+
+          if (!host) {
+            results[idx] = {
+              id,
+              host,
+              resolvedIp: null,
+              reachable: false,
+              status: 'unknown',
+              latencyMs: null,
+              openPorts: [],
+              closedPorts: [],
+              skippedReason: 'invalid_target',
+              error: 'Missing target host.',
+            };
+            continue;
+          }
+
+          try {
+            const resolved = await resolveTarget(host, allowLocal);
+            const checks = await Promise.all(
+              ports.map((port) => probeMonitorPort(resolved.ip, port, timeoutMs))
+            );
+            const openPorts = checks.filter((c) => c.open).map((c) => c.port).sort((a, b) => a - b);
+            const closedPorts = checks.filter((c) => !c.open).map((c) => c.port).sort((a, b) => a - b);
+            const aliveChecks = checks.filter((c) => c.alive && c.latencyMs !== null);
+            const reachable = aliveChecks.length > 0;
+            const latencyMs = reachable
+              ? Math.round(
+                  Math.min(...aliveChecks.map((c) => c.latencyMs as number)) * 10
+                ) / 10
+              : null;
+
+            const status: 'up' | 'degraded' | 'down' = !reachable
+              ? 'down'
+              : latencyMs !== null && latencyMs > thresholdMs
+                ? 'degraded'
+                : 'up';
+
+            results[idx] = {
+              id,
+              host,
+              resolvedIp: resolved.ip,
+              reachable,
+              status,
+              latencyMs,
+              openPorts,
+              closedPorts,
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Target check failed.';
+            const isCloudPrivate = /private|loopback|reserved|cloud server/i.test(msg);
+            const isDns = /resolved/i.test(msg);
+            results[idx] = {
+              id,
+              host,
+              resolvedIp: null,
+              reachable: false,
+              status: isCloudPrivate ? 'unknown' : 'down',
+              latencyMs: null,
+              openPorts: [],
+              closedPorts: [],
+              skippedReason: isCloudPrivate ? 'cloud_private_ip' : isDns ? 'dns_failed' : 'invalid_target',
+              error: msg,
+            };
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        checkedAt: new Date().toISOString(),
+        localLanScan: allowLocal,
+        durationMs: Date.now() - startedAt,
+        source: 'server',
+        results,
+      });
+    } finally {
+      activeMonitorSweepCount = Math.max(0, activeMonitorSweepCount - 1);
     }
   });
 
