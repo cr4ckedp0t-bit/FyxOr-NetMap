@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, Download, MonitorDown, Terminal, X } from 'lucide-react';
+import { Box, Check, Copy, Download, Globe, Loader2, MonitorDown, Terminal, X } from 'lucide-react';
 import type { DeviceRole, NetworkNode, NodeStatus, OsFamily, TopologyMap } from '../types/network';
 import { OS_LABELS, ROLE_LABELS } from './DeviceIcon';
 import { deriveSubnetFromIp, exportTopologyAsMarkdown, exportTopologyAsSvg } from '../utils/parsers';
@@ -228,16 +228,18 @@ interface ExportModalProps {
 export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportModalProps) {
   const [copied, setCopied] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [exporting3d, setExporting3d] = useState<'glb' | 'html' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
-  const downloadBlob = (content: string, filename: string, mime: string) => {
+  const downloadBlob = (content: BlobPart, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const slug =
@@ -246,6 +248,36 @@ export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportMo
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 64) || 'fyxor-topology';
+
+  const handleExportGlb = async () => {
+    setExportError(null);
+    setExporting3d('glb');
+    try {
+      const { exportTopologyAsGlb } = await import('../three/export3d');
+      const glbBytes = await exportTopologyAsGlb(map, isDark);
+      downloadBlob(glbBytes as BlobPart, `${slug}-3d.glb`, 'model/gltf-binary');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to generate 3D GLB scene.');
+    } finally {
+      setExporting3d(null);
+    }
+  };
+
+  const handleExportWalkHtml = async () => {
+    setExportError(null);
+    setExporting3d('html');
+    try {
+      const { exportTopologyAsWalkableHtml } = await import('../three/export3d');
+      const html = await exportTopologyAsWalkableHtml(map, isDark);
+      downloadBlob(html, `${slug}-3d-walk.html`, 'text/html;charset=utf-8');
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'Failed to generate walkable 3D HTML scene.'
+      );
+    } finally {
+      setExporting3d(null);
+    }
+  };
 
   const handleCopyJson = async () => {
     await navigator.clipboard.writeText(JSON.stringify(map, null, 2));
@@ -276,8 +308,8 @@ StartupWMClass=FyxOr NetMap
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between">
+      <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between shrink-0">
           <div>
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
               Export Topology
@@ -296,7 +328,7 @@ StartupWMClass=FyxOr NetMap
           </button>
         </div>
 
-        <div className="p-5 space-y-3">
+        <div className="p-5 space-y-3 overflow-y-auto">
           <button
             type="button"
             onClick={() => downloadBlob(exportTopologyAsSvg(map, isDark), `${slug}.svg`, 'image/svg+xml')}
@@ -305,6 +337,46 @@ StartupWMClass=FyxOr NetMap
             <span>Vector Diagram (SVG)</span>
             <Download className="w-4 h-4 text-slate-500" />
           </button>
+
+          <button
+            type="button"
+            disabled={exporting3d !== null}
+            onClick={handleExportWalkHtml}
+            className="w-full h-11 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-60 flex items-center justify-between text-sm font-medium cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <Globe className="w-4 h-4" />
+              {exporting3d === 'html' ? 'Building Walkable 3D Scene...' : 'Walkable 3D Environment (HTML)'}
+            </span>
+            {exporting3d === 'html' ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={exporting3d !== null}
+            onClick={handleExportGlb}
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 flex items-center justify-between text-sm font-medium cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <Box className="w-4 h-4 text-slate-500" />
+              {exporting3d === 'glb' ? 'Generating 3D GLB Model...' : '3D Environment Model (GLB)'}
+            </span>
+            {exporting3d === 'glb' ? (
+              <Loader2 className="w-4 h-4 animate-spin text-slate-500" />
+            ) : (
+              <Download className="w-4 h-4 text-slate-500" />
+            )}
+          </button>
+
+          {exportError && (
+            <div className="px-3 py-2 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-red-700 dark:text-red-300">
+              {exportError}
+            </div>
+          )}
 
           <button
             type="button"

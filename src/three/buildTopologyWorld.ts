@@ -125,11 +125,17 @@ function computeWalkablePositions(nodes: NetworkNode[]): Map<string, THREE.Vecto
   return positions;
 }
 
+export interface BuildWorldOptions {
+  forExport?: boolean;
+}
+
 export function buildTopologyWorld(
   map: TopologyMap,
   isDark: boolean,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  options: BuildWorldOptions = {}
 ): BuiltTopologyWorld {
+  const forExport = Boolean(options.forExport);
   const root = new THREE.Group();
   root.name = `topology-world-${map.id}`;
 
@@ -150,22 +156,7 @@ export function buildTopologyWorld(
     return t;
   };
 
-  // Extended floor plane (grounded infinite facility deck fading into horizon fog)
-  const floorTex = trackTex(createFloorGridTexture(isDark, maxAnisotropy));
-  floorTex.repeat.set(90, 90);
-  const floorMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      map: floorTex,
-      roughness: isDark ? 0.72 : 0.82,
-      metalness: isDark ? 0.18 : 0.06,
-    })
-  );
-  const floorMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(420, 420)), floorMat);
-  floorMesh.rotation.x = -Math.PI / 2;
-  floorMesh.receiveShadow = true;
-  root.add(floorMesh);
-
-  // Compute walkable positions
+  // Compute walkable positions first so export bounds can frame the campus tightly
   const nodePositions = computeWalkablePositions(map.nodes);
   let maxRadius = 16;
   let maxZ = 8;
@@ -175,6 +166,29 @@ export function buildTopologyWorld(
     if (pos.z > maxZ) maxZ = pos.z;
   });
   const boundsRadius = Math.max(24, maxRadius + 14);
+
+  // Extended floor plane in live walkthrough, or tightly framed deck slab for GLB export
+  const floorTex = trackTex(createFloorGridTexture(isDark, maxAnisotropy));
+  const floorSpan = forExport ? boundsRadius * 2.2 : 420;
+  const tileRepeat = forExport ? Math.max(8, Math.round(floorSpan / 4.5)) : 90;
+  floorTex.repeat.set(tileRepeat, tileRepeat);
+  const floorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: floorTex,
+      roughness: isDark ? 0.72 : 0.82,
+      metalness: isDark ? 0.18 : 0.06,
+    })
+  );
+  const floorMesh = forExport
+    ? new THREE.Mesh(trackGeo(new THREE.BoxGeometry(floorSpan, 0.24, floorSpan)), floorMat)
+    : new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(floorSpan, floorSpan)), floorMat);
+  if (forExport) {
+    floorMesh.position.y = -0.12;
+  } else {
+    floorMesh.rotation.x = -Math.PI / 2;
+  }
+  floorMesh.receiveShadow = true;
+  root.add(floorMesh);
 
   // Subtle architectural outer perimeter bollards/pillars around campus
   const pillarCount = 16;
@@ -186,7 +200,6 @@ export function buildTopologyWorld(
       metalness: 0.6,
     })
   );
-  const pillarInst = new THREE.InstancedMesh(pillarGeo, pillarMat, pillarCount);
   const beaconCapGeo = trackGeo(new THREE.BoxGeometry(0.5, 0.14, 0.5));
   const beaconCapMat = trackMat(
     new THREE.MeshStandardMaterial({
@@ -196,25 +209,41 @@ export function buildTopologyWorld(
       roughness: 0.25,
     })
   );
-  const beaconInst = new THREE.InstancedMesh(beaconCapGeo, beaconCapMat, pillarCount);
-  const dummy = new THREE.Object3D();
-  const ringR = boundsRadius + 6;
-  for (let i = 0; i < pillarCount; i++) {
-    const angle = (i / pillarCount) * Math.PI * 2;
-    const px = Math.cos(angle) * ringR;
-    const pz = Math.sin(angle) * ringR;
-    dummy.position.set(px, 2.6, pz);
-    dummy.rotation.set(0, -angle, 0);
-    dummy.updateMatrix();
-    pillarInst.setMatrixAt(i, dummy.matrix);
+  const ringR = boundsRadius + (forExport ? 0.5 : 6);
+  if (forExport) {
+    for (let i = 0; i < pillarCount; i++) {
+      const angle = (i / pillarCount) * Math.PI * 2;
+      const px = Math.cos(angle) * ringR;
+      const pz = Math.sin(angle) * ringR;
+      const pillar = new THREE.Mesh(pillarGeo, pillarMat);
+      pillar.position.set(px, 2.6, pz);
+      pillar.rotation.y = -angle;
+      const cap = new THREE.Mesh(beaconCapGeo, beaconCapMat);
+      cap.position.set(px, 5.28, pz);
+      cap.rotation.y = -angle;
+      root.add(pillar, cap);
+    }
+  } else {
+    const pillarInst = new THREE.InstancedMesh(pillarGeo, pillarMat, pillarCount);
+    const beaconInst = new THREE.InstancedMesh(beaconCapGeo, beaconCapMat, pillarCount);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < pillarCount; i++) {
+      const angle = (i / pillarCount) * Math.PI * 2;
+      const px = Math.cos(angle) * ringR;
+      const pz = Math.sin(angle) * ringR;
+      dummy.position.set(px, 2.6, pz);
+      dummy.rotation.set(0, -angle, 0);
+      dummy.updateMatrix();
+      pillarInst.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(px, 5.28, pz);
-    dummy.updateMatrix();
-    beaconInst.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(px, 5.28, pz);
+      dummy.updateMatrix();
+      beaconInst.setMatrixAt(i, dummy.matrix);
+    }
+    pillarInst.instanceMatrix.needsUpdate = true;
+    beaconInst.instanceMatrix.needsUpdate = true;
+    root.add(pillarInst, beaconInst);
   }
-  pillarInst.instanceMatrix.needsUpdate = true;
-  beaconInst.instanceMatrix.needsUpdate = true;
-  root.add(pillarInst, beaconInst);
 
   // Group nodes by subnet for walkable raised bay pads
   const subnetGroups = new Map<string, NetworkNode[]>();
@@ -391,9 +420,9 @@ export function buildTopologyWorld(
     });
   }
 
-  // Instanced packet light capsules flowing along every link curve
+  // Instanced packet light capsules flowing along every link curve (live view only)
   let packetMesh: THREE.InstancedMesh | null = null;
-  if (packetRoutes.length > 0) {
+  if (!forExport && packetRoutes.length > 0) {
     const packetGeo = trackGeo(new THREE.SphereGeometry(0.11, 10, 10));
     const packetMat = trackMat(
       new THREE.MeshBasicMaterial({
