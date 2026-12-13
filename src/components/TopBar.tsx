@@ -1,0 +1,58 @@
+export type WorkspaceView = 'topology' | 'inventory' | 'discover' | 'import';
+
+interface TopBarProps {
+  activeView: WorkspaceView;
+  onSelectView: (view: WorkspaceView) => void;
+  onOpenExport: () => void;
+}
+
+const NAV_ITEMS: Array<{ id: WorkspaceView; label: string }> = [
+  { id: 'topology', label: 'Topology' },
+  { id: 'inventory', label: 'Inventory' },
+  { id: 'discover', label: 'Discover' },
+  { id: 'import', label: 'Import' },
+];
+
+export function TopBar({ activeView, onSelectView, onOpenExport }: TopBarProps) {
+  return (
+    <header className="h-14 shrink-0 border-b border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 px-6 flex items-center justify-between gap-8">
+      <button
+        type="button"
+        onClick={() => onSelectView('topology')}
+        className="font-display text-lg font-bold tracking-normal [word-spacing:0.24em] text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
+      >
+        FyxOr NetMap
+      </button>
+
+      <nav className="flex items-center gap-6 overflow-x-auto" aria-label="Primary">
+        {NAV_ITEMS.map((item) => {
+          const active = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectView(item.id)}
+              className={`py-1.5 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                active
+                  ? 'border-cyan-500 text-slate-950 dark:text-white'
+                  : 'border-transparent text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="shrink-0">
+        <button
+          type="button"
+          onClick={onOpenExport}
+          className="px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+        >
+          Export Map
+        </button>
+      </div>
+    </header>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "FyxOr NetMap",
+  "description": "Interactive network topology mapper, host discovery console, and service inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

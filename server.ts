@@ -1,0 +1,1834 @@
+import express from 'express';
+import type { Request, Response } from 'express';
+import { execFile, spawn } from 'node:child_process';
+import dgram from 'node:dgram';
+import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import tls from 'node:tls';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const BIND_HOST = process.env.HOST?.trim() || '0.0.0.0';
+const HOSTNAME_REGEX = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+
+function isPrivateOrReservedIPv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function parseIpv6Hextets(ip: string): number[] | null {
+  const clean = ip.split('%')[0].trim().toLowerCase();
+  if (!net.isIPv6(clean)) return null;
+
+  let working = clean;
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = working.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const sides = working.split('::');
+  if (sides.length > 2) return null;
+  const left = sides[0] ? sides[0].split(':') : [];
+  const right = sides.length === 2 && sides[1] ? sides[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (sides.length === 1 && missing !== 0) return null;
+  if (sides.length === 2 && missing < 1) return null;
+
+  const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const hextets = full.map((h) => Number.parseInt(h, 16));
+  if (hextets.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff)) return null;
+  return hextets;
+}
+
+function hextetsToIpv4(h6: number, h7: number): string {
+  return [(h6 >>> 8) & 255, h6 & 255, (h7 >>> 8) & 255, h7 & 255].join('.');
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.split('%')[0].trim().toLowerCase();
+  if (net.isIPv4(normalized)) {
+    return isPrivateOrReservedIPv4(normalized);
+  }
+  const h = parseIpv6Hextets(normalized);
+  if (!h) return true;
+
+  const allZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  // :: (unspecified) or ::1 (loopback)
+  if (allZeroPrefix && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
+  // IPv4-mapped (::ffff:a.b.c.d or ::ffff:7f00:1) or IPv4-compatible (::a.b.c.d)
+  if (allZeroPrefix && (h[5] === 0xffff || h[5] === 0)) {
+    return isPrivateOrReservedIPv4(hextetsToIpv4(h[6], h[7]));
+  }
+  // NAT64 64:ff9b::/96 or 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return isPrivateOrReservedIPv4(hextetsToIpv4(h[6], h[7]));
+  }
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+  // 100::/64 discard prefix
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+  // 2001:db8::/32 documentation & 2001::/32 Teredo & 2002::/16 6to4
+  if (h[0] === 0x2001 && (h[1] === 0x0db8 || h[1] === 0)) return true;
+  if (h[0] === 0x2002) return true;
+  // fc00::/7 ULA, fe80::/10 link-local, ff00::/8 multicast
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  if ((h[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isMetadataOrUnsafeIp(ip: string): boolean {
+  const normalized = ip.split('%')[0].trim().toLowerCase();
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 169 && b === 254) return true; // cloud metadata & link-local
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+  const h = parseIpv6Hextets(normalized);
+  if (!h) return true;
+  const allZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  if (allZeroPrefix && h[5] === 0 && h[6] === 0 && h[7] === 0) return true; // ::
+  if (allZeroPrefix && h[5] === 0xffff) {
+    return isMetadataOrUnsafeIp(hextetsToIpv4(h[6], h[7]));
+  }
+  if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isCloudRuntime(): boolean {
+  return Boolean(
+    process.env.K_SERVICE ||
+      process.env.CLOUD_RUN_JOB ||
+      process.env.FUNCTION_TARGET ||
+      process.env.GAE_APPLICATION
+  );
+}
+
+function isLoopbackClient(req: Request): boolean {
+  if (req.headers['x-forwarded-for'] || req.headers['forwarded'] || req.headers['x-real-ip']) {
+    return false;
+  }
+  const addr = req.socket.remoteAddress ?? '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function isLocalScanPermitted(req: Request): boolean {
+  if (isCloudRuntime()) return false;
+  return isLoopbackClient(req) || process.env.FYXOR_ALLOW_LOCAL_SCAN === 'true';
+}
+
+async function resolveTarget(
+  target: string,
+  allowPrivateLan: boolean
+): Promise<{ ip: string; family: 4 | 6; hostname: string }> {
+  const clean = target.trim().toLowerCase();
+  if (!clean || clean.length > 253 || clean.includes('%')) {
+    throw new Error('Target host is invalid.');
+  }
+
+  if (net.isIP(clean)) {
+    if (allowPrivateLan) {
+      if (isMetadataOrUnsafeIp(clean)) {
+        throw new Error('Link-local metadata and reserved multicast IP ranges cannot be probed.');
+      }
+    } else if (isPrivateOrReservedIp(clean)) {
+      throw new Error('Private, loopback, and reserved IP ranges cannot be probed from the cloud server.');
+    }
+    return {
+      ip: clean,
+      family: net.isIPv6(clean) ? 6 : 4,
+      hostname: clean,
+    };
+  }
+
+  if (
+    !HOSTNAME_REGEX.test(clean) ||
+    (!allowPrivateLan && (clean === 'localhost' || clean.endsWith('.local') || clean.endsWith('.internal')))
+  ) {
+    throw new Error(
+      allowPrivateLan
+        ? 'Please enter a valid hostname or IP address.'
+        : 'Please enter a valid public domain name or public IP address.'
+    );
+  }
+
+  const addresses = await dns.lookup(clean, { all: true, verbatim: true });
+  if (!addresses || addresses.length === 0) {
+    throw new Error('Hostname could not be resolved.');
+  }
+
+  for (const entry of addresses) {
+    if (allowPrivateLan) {
+      if (isMetadataOrUnsafeIp(entry.address)) {
+        throw new Error('Resolved address is a link-local metadata or reserved IP.');
+      }
+    } else if (isPrivateOrReservedIp(entry.address)) {
+      throw new Error('Resolved address belongs to a private or reserved network.');
+    }
+  }
+
+  const preferred = addresses.find((a) => a.family === 4) ?? addresses[0];
+  return {
+    ip: preferred.address,
+    family: preferred.family === 6 ? 6 : 4,
+    hostname: clean,
+  };
+}
+
+function ipv4ToInt(ip: string): number {
+  const parts = ip.split('.').map(Number);
+  return (((parts[0] << 24) >>> 0) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function intToIpv4(num: number): string {
+  return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.');
+}
+
+function netmaskToPrefix(mask: string): number {
+  const n = ipv4ToInt(mask);
+  let count = 0;
+  for (let i = 31; i >= 0; i -= 1) {
+    if ((n & (1 << i)) !== 0) count += 1;
+    else break;
+  }
+  return count;
+}
+
+function getLocalInterfaces(): Array<{ name: string; address: string; netmask: string; cidr: string }> {
+  const ifaces = os.networkInterfaces();
+  const out: Array<{ name: string; address: string; netmask: string; cidr: string }> = [];
+  for (const [name, list] of Object.entries(ifaces)) {
+    if (!list) continue;
+    for (const info of list) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (isMetadataOrUnsafeIp(info.address)) continue;
+      const rawPrefix = netmaskToPrefix(info.netmask || '255.255.255.0');
+      const scanPrefix = Math.max(24, Math.min(30, rawPrefix));
+      const maskInt = scanPrefix === 0 ? 0 : (~0 << (32 - scanPrefix)) >>> 0;
+      const networkIp = intToIpv4((ipv4ToInt(info.address) & maskInt) >>> 0);
+      out.push({
+        name,
+        address: info.address,
+        netmask: info.netmask,
+        cidr: `${networkIp}/${scanPrefix}`,
+      });
+    }
+  }
+  return out;
+}
+
+async function readArpNeighbors(): Promise<Map<string, string>> {
+  const arpMap = new Map<string, string>();
+  try {
+    const raw = await fs.readFile('/proc/net/arp', 'utf8');
+    const lines = raw.split(/\r?\n/).slice(1);
+    for (const line of lines) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length >= 4) {
+        const ip = cols[0];
+        const flags = cols[2];
+        const mac = cols[3].toLowerCase();
+        if (net.isIPv4(ip) && flags !== '0x0' && mac !== '00:00:00:00:00:00') {
+          arpMap.set(ip, mac);
+        }
+      }
+    }
+  } catch {
+    // Fallback below on non-proc systems
+  }
+
+  if (arpMap.size === 0) {
+    try {
+      const { stdout } = await execFileAsync('ip', ['neigh', 'show'], { timeout: 1500 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const match = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+.*?\blladdr\s+([0-9a-f:]{17})\s+(\S+)/i);
+        if (match && !/FAILED/i.test(match[3])) {
+          arpMap.set(match[1], match[2].toLowerCase());
+        }
+      }
+    } catch {
+      try {
+        const { stdout } = await execFileAsync('arp', ['-an'], { timeout: 1500 });
+        for (const line of stdout.split(/\r?\n/)) {
+          const match = line.match(/\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-f:]{17})/i);
+          if (match) {
+            arpMap.set(match[1], match[2].toLowerCase());
+          }
+        }
+      } catch {
+        // Ignore if neither ip nor arp binary is available
+      }
+    }
+  }
+  return arpMap;
+}
+
+const PORT_SERVICE_NAMES: Record<number, string> = {
+  21: 'ftp',
+  22: 'ssh',
+  23: 'telnet',
+  25: 'smtp',
+  53: 'domain',
+  80: 'http',
+  110: 'pop3',
+  111: 'rpcbind',
+  123: 'ntp',
+  139: 'netbios-ssn',
+  143: 'imap',
+  161: 'snmp',
+  389: 'ldap',
+  443: 'https',
+  445: 'microsoft-ds',
+  514: 'syslog',
+  548: 'afp',
+  587: 'submission',
+  631: 'ipp',
+  873: 'rsync',
+  993: 'imaps',
+  995: 'pop3s',
+  1080: 'socks',
+  1194: 'openvpn',
+  1433: 'ms-sql-s',
+  1521: 'oracle',
+  1883: 'mqtt',
+  2049: 'nfs',
+  2375: 'docker',
+  2376: 'docker-tls',
+  3000: 'http-dev',
+  3128: 'squid-http',
+  3283: 'net-assistant',
+  3306: 'mysql',
+  3389: 'ms-wbt-server',
+  3689: 'daap',
+  4369: 'epmd',
+  5000: 'upnp',
+  5060: 'sip',
+  5432: 'postgresql',
+  5555: 'adb-wifi',
+  5672: 'amqp',
+  5900: 'vnc',
+  6379: 'redis',
+  6443: 'kubernetes-api',
+  7000: 'airplay',
+  7001: 'afs3',
+  8000: 'http-alt',
+  8080: 'http-proxy',
+  8081: 'http-alt',
+  8443: 'https-alt',
+  8888: 'http-alt',
+  9000: 'cslistener',
+  9090: 'prometheus',
+  9100: 'jetdirect',
+  9200: 'elasticsearch',
+  9443: 'https-alt',
+  10000: 'webmin',
+  11211: 'memcache',
+  27017: 'mongodb',
+  51820: 'wireguard',
+  62078: 'iphone-sync',
+};
+
+const MAC_OUI_TABLE: Record<
+  string,
+  { vendor: string; category: 'apple' | 'android_mobile' | 'laptop_oem' | 'network' | 'iot' | 'virtual' | 'compute' }
+> = {
+  // Apple
+  '001cb3': { vendor: 'Apple', category: 'apple' },
+  '0023df': { vendor: 'Apple', category: 'apple' },
+  '002500': { vendor: 'Apple', category: 'apple' },
+  '0026bb': { vendor: 'Apple', category: 'apple' },
+  '0050e4': { vendor: 'Apple', category: 'apple' },
+  '040cce': { vendor: 'Apple', category: 'apple' },
+  '041552': { vendor: 'Apple', category: 'apple' },
+  '04489a': { vendor: 'Apple', category: 'apple' },
+  '04d3cf': { vendor: 'Apple', category: 'apple' },
+  '086698': { vendor: 'Apple', category: 'apple' },
+  '0c3021': { vendor: 'Apple', category: 'apple' },
+  '0c4de9': { vendor: 'Apple', category: 'apple' },
+  '1040f3': { vendor: 'Apple', category: 'apple' },
+  '14109f': { vendor: 'Apple', category: 'apple' },
+  '18af61': { vendor: 'Apple', category: 'apple' },
+  '1c36bb': { vendor: 'Apple', category: 'apple' },
+  '20a2e4': { vendor: 'Apple', category: 'apple' },
+  '24a074': { vendor: 'Apple', category: 'apple' },
+  '28cfe9': { vendor: 'Apple', category: 'apple' },
+  '2c1f23': { vendor: 'Apple', category: 'apple' },
+  '3035ad': { vendor: 'Apple', category: 'apple' },
+  '34363b': { vendor: 'Apple', category: 'apple' },
+  '38c986': { vendor: 'Apple', category: 'apple' },
+  '3c0630': { vendor: 'Apple', category: 'apple' },
+  '40331a': { vendor: 'Apple', category: 'apple' },
+  '40b395': { vendor: 'Apple', category: 'apple' },
+  '44d884': { vendor: 'Apple', category: 'apple' },
+  '48437c': { vendor: 'Apple', category: 'apple' },
+  '4c57ca': { vendor: 'Apple', category: 'apple' },
+  '50ead6': { vendor: 'Apple', category: 'apple' },
+  '542696': { vendor: 'Apple', category: 'apple' },
+  '5855ca': { vendor: 'Apple', category: 'apple' },
+  '5c969d': { vendor: 'Apple', category: 'apple' },
+  '60c547': { vendor: 'Apple', category: 'apple' },
+  '64200c': { vendor: 'Apple', category: 'apple' },
+  '68ab1e': { vendor: 'Apple', category: 'apple' },
+  '6c4008': { vendor: 'Apple', category: 'apple' },
+  '701124': { vendor: 'Apple', category: 'apple' },
+  '74e1b6': { vendor: 'Apple', category: 'apple' },
+  '7831c1': { vendor: 'Apple', category: 'apple' },
+  '7c6df8': { vendor: 'Apple', category: 'apple' },
+  '80ea96': { vendor: 'Apple', category: 'apple' },
+  '84fcfe': { vendor: 'Apple', category: 'apple' },
+  '8866a5': { vendor: 'Apple', category: 'apple' },
+  '8c8590': { vendor: 'Apple', category: 'apple' },
+  '90b21f': { vendor: 'Apple', category: 'apple' },
+  '94f6a3': { vendor: 'Apple', category: 'apple' },
+  '9801a7': { vendor: 'Apple', category: 'apple' },
+  '9c207b': { vendor: 'Apple', category: 'apple' },
+  'a0999b': { vendor: 'Apple', category: 'apple' },
+  'a483e7': { vendor: 'Apple', category: 'apple' },
+  'a85b78': { vendor: 'Apple', category: 'apple' },
+  'acbc32': { vendor: 'Apple', category: 'apple' },
+  'b03495': { vendor: 'Apple', category: 'apple' },
+  'b4f0ab': { vendor: 'Apple', category: 'apple' },
+  'b8c111': { vendor: 'Apple', category: 'apple' },
+  'bc52b7': { vendor: 'Apple', category: 'apple' },
+  'c0847a': { vendor: 'Apple', category: 'apple' },
+  'c4b301': { vendor: 'Apple', category: 'apple' },
+  'c82a14': { vendor: 'Apple', category: 'apple' },
+  'cc088d': { vendor: 'Apple', category: 'apple' },
+  'd0034b': { vendor: 'Apple', category: 'apple' },
+  'd49a20': { vendor: 'Apple', category: 'apple' },
+  'd89695': { vendor: 'Apple', category: 'apple' },
+  'dc2b2a': { vendor: 'Apple', category: 'apple' },
+  'e0b9ba': { vendor: 'Apple', category: 'apple' },
+  'e4ce8f': { vendor: 'Apple', category: 'apple' },
+  'e80688': { vendor: 'Apple', category: 'apple' },
+  'ec3586': { vendor: 'Apple', category: 'apple' },
+  'f01898': { vendor: 'Apple', category: 'apple' },
+  'f4f15a': { vendor: 'Apple', category: 'apple' },
+  'f81edf': { vendor: 'Apple', category: 'apple' },
+  'fc253f': { vendor: 'Apple', category: 'apple' },
+  // Samsung
+  '0007ab': { vendor: 'Samsung', category: 'android_mobile' },
+  '0012fb': { vendor: 'Samsung', category: 'android_mobile' },
+  '001377': { vendor: 'Samsung', category: 'android_mobile' },
+  '001599': { vendor: 'Samsung', category: 'android_mobile' },
+  '001632': { vendor: 'Samsung', category: 'android_mobile' },
+  '0017d5': { vendor: 'Samsung', category: 'android_mobile' },
+  '0018af': { vendor: 'Samsung', category: 'android_mobile' },
+  '001a8a': { vendor: 'Samsung', category: 'android_mobile' },
+  '001b98': { vendor: 'Samsung', category: 'android_mobile' },
+  '001d25': { vendor: 'Samsung', category: 'android_mobile' },
+  '001df6': { vendor: 'Samsung', category: 'android_mobile' },
+  '001e7d': { vendor: 'Samsung', category: 'android_mobile' },
+  '002119': { vendor: 'Samsung', category: 'android_mobile' },
+  '002339': { vendor: 'Samsung', category: 'android_mobile' },
+  '002454': { vendor: 'Samsung', category: 'android_mobile' },
+  '002566': { vendor: 'Samsung', category: 'android_mobile' },
+  '00265f': { vendor: 'Samsung', category: 'android_mobile' },
+  '0808c2': { vendor: 'Samsung', category: 'android_mobile' },
+  '0c1420': { vendor: 'Samsung', category: 'android_mobile' },
+  '101dc0': { vendor: 'Samsung', category: 'android_mobile' },
+  '1449e0': { vendor: 'Samsung', category: 'android_mobile' },
+  '18227e': { vendor: 'Samsung', category: 'android_mobile' },
+  '1c62b8': { vendor: 'Samsung', category: 'android_mobile' },
+  '2013e0': { vendor: 'Samsung', category: 'android_mobile' },
+  '244b81': { vendor: 'Samsung', category: 'android_mobile' },
+  '2827bf': { vendor: 'Samsung', category: 'android_mobile' },
+  '3096fb': { vendor: 'Samsung', category: 'android_mobile' },
+  '34145f': { vendor: 'Samsung', category: 'android_mobile' },
+  '380195': { vendor: 'Samsung', category: 'android_mobile' },
+  '400e85': { vendor: 'Samsung', category: 'android_mobile' },
+  '44783e': { vendor: 'Samsung', category: 'android_mobile' },
+  '4c3c16': { vendor: 'Samsung', category: 'android_mobile' },
+  '5001bb': { vendor: 'Samsung', category: 'android_mobile' },
+  '5440ad': { vendor: 'Samsung', category: 'android_mobile' },
+  '58c38b': { vendor: 'Samsung', category: 'android_mobile' },
+  '5ca39d': { vendor: 'Samsung', category: 'android_mobile' },
+  '60a10a': { vendor: 'Samsung', category: 'android_mobile' },
+  '64b853': { vendor: 'Samsung', category: 'android_mobile' },
+  '684898': { vendor: 'Samsung', category: 'android_mobile' },
+  '6cf373': { vendor: 'Samsung', category: 'android_mobile' },
+  '70f927': { vendor: 'Samsung', category: 'android_mobile' },
+  '781fdb': { vendor: 'Samsung', category: 'android_mobile' },
+  '7ca1ae': { vendor: 'Samsung', category: 'android_mobile' },
+  '8018a7': { vendor: 'Samsung', category: 'android_mobile' },
+  '8425db': { vendor: 'Samsung', category: 'android_mobile' },
+  '88329b': { vendor: 'Samsung', category: 'android_mobile' },
+  '8cf5a3': { vendor: 'Samsung', category: 'android_mobile' },
+  '90187c': { vendor: 'Samsung', category: 'android_mobile' },
+  '94350a': { vendor: 'Samsung', category: 'android_mobile' },
+  '9852b1': { vendor: 'Samsung', category: 'android_mobile' },
+  'a00798': { vendor: 'Samsung', category: 'android_mobile' },
+  'a407b6': { vendor: 'Samsung', category: 'android_mobile' },
+  'a80600': { vendor: 'Samsung', category: 'android_mobile' },
+  'ac5f3e': { vendor: 'Samsung', category: 'android_mobile' },
+  'b4ef39': { vendor: 'Samsung', category: 'android_mobile' },
+  'b85e7b': { vendor: 'Samsung', category: 'android_mobile' },
+  'bc1485': { vendor: 'Samsung', category: 'android_mobile' },
+  'c0bdd1': { vendor: 'Samsung', category: 'android_mobile' },
+  'c44202': { vendor: 'Samsung', category: 'android_mobile' },
+  'c8ba94': { vendor: 'Samsung', category: 'android_mobile' },
+  'cc07ab': { vendor: 'Samsung', category: 'android_mobile' },
+  'd0176a': { vendor: 'Samsung', category: 'android_mobile' },
+  'd487d8': { vendor: 'Samsung', category: 'android_mobile' },
+  'd857ef': { vendor: 'Samsung', category: 'android_mobile' },
+  'dcf090': { vendor: 'Samsung', category: 'android_mobile' },
+  'e09971': { vendor: 'Samsung', category: 'android_mobile' },
+  'e4121d': { vendor: 'Samsung', category: 'android_mobile' },
+  'e8508b': { vendor: 'Samsung', category: 'android_mobile' },
+  'ec1f72': { vendor: 'Samsung', category: 'android_mobile' },
+  'f025b7': { vendor: 'Samsung', category: 'android_mobile' },
+  'f409d8': { vendor: 'Samsung', category: 'android_mobile' },
+  'f8042e': { vendor: 'Samsung', category: 'android_mobile' },
+  'fc1910': { vendor: 'Samsung', category: 'android_mobile' },
+  // Google Pixel
+  '001a11': { vendor: 'Google', category: 'android_mobile' },
+  '3c5ab4': { vendor: 'Google', category: 'android_mobile' },
+  '546009': { vendor: 'Google', category: 'android_mobile' },
+  '6c2f2c': { vendor: 'Google', category: 'android_mobile' },
+  '94eb2c': { vendor: 'Google', category: 'android_mobile' },
+  'a47733': { vendor: 'Google', category: 'android_mobile' },
+  'd86c63': { vendor: 'Google', category: 'android_mobile' },
+  'f4f5d8': { vendor: 'Google', category: 'android_mobile' },
+  'f4f5e8': { vendor: 'Google', category: 'android_mobile' },
+  'f88fca': { vendor: 'Google', category: 'android_mobile' },
+  // Xiaomi / Redmi / POCO
+  '04cf8c': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '0c1daf': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '102ab3': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '14f65a': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '185936': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '286c07': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '34ce00': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '38a4ed': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '50642b': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '584498': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '640980': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '64b473': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '742344': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '7811dc': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '7c1dd9': { vendor: 'Xiaomi', category: 'android_mobile' },
+  '9c99a0': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'a45046': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'b0e235': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'c40bcb': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'd4970b': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'f0b429': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'f48b32': { vendor: 'Xiaomi', category: 'android_mobile' },
+  'f8a45f': { vendor: 'Xiaomi', category: 'android_mobile' },
+  // OnePlus / OPPO / Motorola / Huawei
+  '1c77f6': { vendor: 'OnePlus / OPPO', category: 'android_mobile' },
+  '38f9d3': { vendor: 'OnePlus / OPPO', category: 'android_mobile' },
+  '4c6371': { vendor: 'OnePlus / OPPO', category: 'android_mobile' },
+  '64a2f9': { vendor: 'OnePlus', category: 'android_mobile' },
+  '94652d': { vendor: 'OnePlus', category: 'android_mobile' },
+  'a091c8': { vendor: 'OnePlus / OPPO', category: 'android_mobile' },
+  'c0eefb': { vendor: 'OnePlus', category: 'android_mobile' },
+  '1c56fe': { vendor: 'Motorola', category: 'android_mobile' },
+  '34bb26': { vendor: 'Motorola', category: 'android_mobile' },
+  '408805': { vendor: 'Motorola', category: 'android_mobile' },
+  '60beb5': { vendor: 'Motorola', category: 'android_mobile' },
+  '84100d': { vendor: 'Motorola', category: 'android_mobile' },
+  '9068c3': { vendor: 'Motorola', category: 'android_mobile' },
+  'a470d6': { vendor: 'Motorola', category: 'android_mobile' },
+  'cc3d82': { vendor: 'Motorola', category: 'android_mobile' },
+  'e0757d': { vendor: 'Motorola', category: 'android_mobile' },
+  'f8e079': { vendor: 'Motorola', category: 'android_mobile' },
+  '001882': { vendor: 'Huawei', category: 'android_mobile' },
+  '001e10': { vendor: 'Huawei', category: 'android_mobile' },
+  '00259e': { vendor: 'Huawei', category: 'android_mobile' },
+  '101b54': { vendor: 'Huawei', category: 'android_mobile' },
+  '240995': { vendor: 'Huawei', category: 'android_mobile' },
+  '283152': { vendor: 'Huawei', category: 'android_mobile' },
+  '4846fb': { vendor: 'Huawei', category: 'android_mobile' },
+  '60de44': { vendor: 'Huawei', category: 'android_mobile' },
+  '80b686': { vendor: 'Huawei', category: 'android_mobile' },
+  'ac853d': { vendor: 'Huawei', category: 'android_mobile' },
+  'e0247f': { vendor: 'Huawei', category: 'android_mobile' },
+  // Virtualization / Network / Compute / IoT
+  '525400': { vendor: 'QEMU / KVM', category: 'virtual' },
+  '005056': { vendor: 'VMware', category: 'virtual' },
+  '000c29': { vendor: 'VMware', category: 'virtual' },
+  '080027': { vendor: 'VirtualBox', category: 'virtual' },
+  '00155d': { vendor: 'Microsoft Hyper-V', category: 'virtual' },
+  '0242ac': { vendor: 'Docker', category: 'virtual' },
+  '7483c2': { vendor: 'Ubiquiti', category: 'network' },
+  'b4fbe4': { vendor: 'Ubiquiti', category: 'network' },
+  'fcecda': { vendor: 'Ubiquiti', category: 'network' },
+  '18e829': { vendor: 'Ubiquiti', category: 'network' },
+  '24a43c': { vendor: 'Ubiquiti', category: 'network' },
+  '4c5e0c': { vendor: 'MikroTik', category: 'network' },
+  '6c3b6b': { vendor: 'MikroTik', category: 'network' },
+  'd4ca6d': { vendor: 'MikroTik', category: 'network' },
+  'e48d8c': { vendor: 'MikroTik', category: 'network' },
+  '50c7bf': { vendor: 'TP-Link', category: 'network' },
+  '60e327': { vendor: 'TP-Link', category: 'network' },
+  '98dac4': { vendor: 'TP-Link', category: 'network' },
+  'b0be76': { vendor: 'TP-Link', category: 'network' },
+  '001132': { vendor: 'Synology', category: 'compute' },
+  // Laptop / PC / Wireless OEMs
+  '001500': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '001b77': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '00216a': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '0024d6': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '0024d7': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '3c970e': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '4851b7': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '5c514f': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '605718': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '74e543': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '7c7a91': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '8086f2': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '843a4b': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '8c8d28': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '94659c': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'a0a8cd': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'a4c3f0': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'b46bfc': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'bc7737': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'c8f733': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'dc5360': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'e09467': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'e4b318': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'f0d5bf': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  'f8633f': { vendor: 'Intel Wireless', category: 'laptop_oem' },
+  '00215d': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '00247e': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '28d244': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '54ee75': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '606c66': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '705a0f': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '8c1645': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '98fa9b': { vendor: 'Lenovo', category: 'laptop_oem' },
+  'c85b76': { vendor: 'Lenovo', category: 'laptop_oem' },
+  'e86a64': { vendor: 'Lenovo', category: 'laptop_oem' },
+  'f0def1': { vendor: 'Lenovo', category: 'laptop_oem' },
+  '281878': { vendor: 'Microsoft Surface', category: 'laptop_oem' },
+  '6045bd': { vendor: 'Microsoft Surface', category: 'laptop_oem' },
+  '7c1e52': { vendor: 'Microsoft Surface', category: 'laptop_oem' },
+  '985fd3': { vendor: 'Microsoft Surface', category: 'laptop_oem' },
+  'c49ded': { vendor: 'Microsoft Surface', category: 'laptop_oem' },
+  'd8e2df': { vendor: 'Microsoft Surface', category: 'laptop_oem' },
+  '8c04ba': { vendor: 'Framework', category: 'laptop_oem' },
+  'dc41a9': { vendor: 'Framework', category: 'laptop_oem' },
+  '001422': { vendor: 'Dell', category: 'compute' },
+  '141877': { vendor: 'Dell', category: 'compute' },
+  '24b6fd': { vendor: 'Dell', category: 'compute' },
+  '3417eb': { vendor: 'Dell', category: 'compute' },
+  '5c260a': { vendor: 'Dell', category: 'compute' },
+  '848f69': { vendor: 'Dell', category: 'compute' },
+  'f8b156': { vendor: 'Dell', category: 'compute' },
+  '101f74': { vendor: 'HP', category: 'compute' },
+  '2c4138': { vendor: 'HP', category: 'compute' },
+  '3c5282': { vendor: 'HP', category: 'compute' },
+  '40a8f0': { vendor: 'HP', category: 'compute' },
+  '9457a5': { vendor: 'HP', category: 'compute' },
+  'ec9a74': { vendor: 'HP', category: 'compute' },
+  '049226': { vendor: 'ASUS', category: 'compute' },
+  '1c872c': { vendor: 'ASUS', category: 'compute' },
+  '38d547': { vendor: 'ASUS', category: 'compute' },
+  'ac9e17': { vendor: 'ASUS', category: 'compute' },
+  '002622': { vendor: 'Acer', category: 'compute' },
+  '206a8a': { vendor: 'Acer', category: 'compute' },
+  'c03896': { vendor: 'Acer', category: 'compute' },
+  'b827eb': { vendor: 'Raspberry Pi', category: 'iot' },
+  'dca632': { vendor: 'Raspberry Pi', category: 'iot' },
+  'e45f01': { vendor: 'Raspberry Pi', category: 'iot' },
+  '28cdc1': { vendor: 'Raspberry Pi', category: 'iot' },
+  '240ac4': { vendor: 'Espressif IoT', category: 'iot' },
+  '30aea4': { vendor: 'Espressif IoT', category: 'iot' },
+  '84cca8': { vendor: 'Espressif IoT', category: 'iot' },
+  'a4cf12': { vendor: 'Espressif IoT', category: 'iot' },
+  'cc50e3': { vendor: 'Espressif IoT', category: 'iot' },
+};
+
+interface MacVendorLookup {
+  vendor: string;
+  category: 'apple' | 'android_mobile' | 'laptop_oem' | 'network' | 'iot' | 'virtual' | 'compute' | 'randomized';
+  isRandomizedMac: boolean;
+}
+
+function lookupMacVendor(mac?: string): MacVendorLookup | null {
+  if (!mac) return null;
+  const hex = mac.replace(/[^0-9a-f]/gi, '').toLowerCase();
+  if (hex.length < 6) return null;
+  const oui = hex.slice(0, 6);
+  const known = MAC_OUI_TABLE[oui];
+  if (known) {
+    return { vendor: known.vendor, category: known.category, isRandomizedMac: false };
+  }
+  const firstByte = Number.parseInt(hex.slice(0, 2), 16);
+  if (Number.isFinite(firstByte) && (firstByte & 0x02) !== 0) {
+    if (hex.startsWith('0242')) {
+      return { vendor: 'Docker Container', category: 'virtual', isRandomizedMac: false };
+    }
+    return { vendor: 'Private Wi-Fi MAC', category: 'randomized', isRandomizedMac: true };
+  }
+  return null;
+}
+
+async function isLocalMachineLaptop(): Promise<boolean> {
+  if (process.platform === 'linux') {
+    try {
+      const chassis = (await fs.readFile('/sys/class/dmi/id/chassis_type', 'utf8')).trim();
+      if (['8', '9', '10', '11', '14', '30', '31', '32'].includes(chassis)) {
+        return true;
+      }
+    } catch {
+      // DMI optional
+    }
+    try {
+      const supplies = await fs.readdir('/sys/class/power_supply');
+      if (supplies.some((s) => /^BAT\d*$/i.test(s))) {
+        return true;
+      }
+    } catch {
+      // Power supply sysfs optional
+    }
+  } else if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync('sysctl', ['-n', 'hw.model'], { timeout: 300 });
+      if (/macbook/i.test(stdout)) return true;
+    } catch {
+      // Ignore
+    }
+  }
+  return false;
+}
+
+function parsePortSpec(input: unknown, fallback: number[], maxPorts = 65535): number[] {
+  const seen = new Uint8Array(65536);
+  const out: number[] = [];
+
+  const addPort = (p: number) => {
+    if (Number.isInteger(p) && p >= 1 && p <= 65535 && seen[p] === 0 && out.length < maxPorts) {
+      seen[p] = 1;
+      out.push(p);
+    }
+  };
+
+  const parseToken = (token: string) => {
+    const clean = token.trim();
+    if (!clean) return;
+    const rangeMatch = clean.match(/^(\d{1,5})\s*-\s*(\d{1,5})$/);
+    if (rangeMatch) {
+      const a = Math.max(1, Math.min(65535, Number(rangeMatch[1])));
+      const b = Math.max(1, Math.min(65535, Number(rangeMatch[2])));
+      const start = Math.min(a, b);
+      const end = Math.max(a, b);
+      for (let p = start; p <= end && out.length < maxPorts; p += 1) {
+        addPort(p);
+      }
+      return;
+    }
+    if (/^\d{1,5}$/.test(clean)) {
+      addPort(Number(clean));
+    }
+  };
+
+  if (typeof input === 'string') {
+    for (const part of input.split(/[,\s]+/)) {
+      parseToken(part);
+      if (out.length >= maxPorts) break;
+    }
+  } else if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === 'number') {
+        addPort(item);
+      } else if (typeof item === 'string') {
+        for (const part of item.split(/[,\s]+/)) {
+          parseToken(part);
+          if (out.length >= maxPorts) break;
+        }
+      }
+      if (out.length >= maxPorts) break;
+    }
+  }
+
+  return out.length > 0 ? out : fallback;
+}
+
+function probeLanPort(
+  ip: string,
+  port: number,
+  timeoutMs = 300
+): Promise<{ port: number; open: boolean; alive: boolean; latencyMs: number | null; banner?: string }> {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let settled = false;
+    let banner = '';
+    const socket = net.createConnection({ host: ip, port, timeout: timeoutMs });
+
+    const finish = (open: boolean, alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      const elapsed = Math.max(1, Date.now() - started);
+      socket.destroy();
+      resolve({
+        port,
+        open,
+        alive,
+        latencyMs: alive ? elapsed : null,
+        banner: banner ? banner.slice(0, 96) : undefined,
+      });
+    };
+
+    socket.on('connect', () => {
+      setTimeout(() => finish(true, true), 60);
+    });
+
+    socket.on('data', (chunk) => {
+      banner += chunk.toString('utf8').replace(/[\r\n]+/g, ' ').trim();
+      finish(true, true);
+    });
+
+    socket.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ECONNREFUSED') {
+        finish(false, true);
+      } else {
+        finish(false, false);
+      }
+    });
+
+    socket.on('timeout', () => finish(false, false));
+  });
+}
+
+function decodeDnsName(buf: Buffer, startOffset: number): { name: string; nextOffset: number } | null {
+  const labels: string[] = [];
+  let offset = startOffset;
+  let jumped = false;
+  let finalNextOffset = startOffset;
+  let guard = 0;
+
+  while (offset < buf.length && guard < 32) {
+    guard += 1;
+    const len = buf[offset];
+    if (len === 0) {
+      if (!jumped) finalNextOffset = offset + 1;
+      return { name: labels.join('.'), nextOffset: finalNextOffset };
+    }
+    if ((len & 0xc0) === 0xc0) {
+      if (offset + 1 >= buf.length) return null;
+      const ptr = ((len & 0x3f) << 8) | buf[offset + 1];
+      if (!jumped) finalNextOffset = offset + 2;
+      offset = ptr;
+      jumped = true;
+      continue;
+    }
+    if (offset + 1 + len > buf.length) return null;
+    labels.push(buf.subarray(offset + 1, offset + 1 + len).toString('utf8'));
+    offset += 1 + len;
+    if (!jumped) finalNextOffset = offset;
+  }
+  return null;
+}
+
+function queryMdnsPtr(ip: string, timeoutMs = 350): Promise<string | null> {
+  return new Promise((resolve) => {
+    const parts = ip.split('.');
+    if (parts.length !== 4) {
+      resolve(null);
+      return;
+    }
+    const revLabels = [...parts.reverse(), 'in-addr', 'arpa'];
+    const nameChunks: Buffer[] = [];
+    for (const label of revLabels) {
+      const lb = Buffer.from(label, 'utf8');
+      nameChunks.push(Buffer.from([lb.length]), lb);
+    }
+    nameChunks.push(Buffer.from([0x00]));
+    const header = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const footer = Buffer.from([0x00, 0x0c, 0x00, 0x01]);
+    const query = Buffer.concat([header, ...nameChunks, footer]);
+
+    let settled = false;
+    const sock = dgram.createSocket('udp4');
+    const finish = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.close();
+      } catch {
+        // Ignore
+      }
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    sock.on('error', () => finish(null));
+    sock.on('message', (msg) => {
+      try {
+        if (msg.length < 12) return;
+        const anCount = msg.readUInt16BE(6);
+        if (anCount === 0) return;
+        let offset = 12;
+        const qdCount = msg.readUInt16BE(4);
+        for (let q = 0; q < qdCount; q += 1) {
+          const decoded = decodeDnsName(msg, offset);
+          if (!decoded) return;
+          offset = decoded.nextOffset + 4;
+        }
+        for (let a = 0; a < anCount && offset + 10 <= msg.length; a += 1) {
+          const nameDec = decodeDnsName(msg, offset);
+          if (!nameDec) break;
+          offset = nameDec.nextOffset;
+          if (offset + 10 > msg.length) break;
+          const rtype = msg.readUInt16BE(offset);
+          const rdlen = msg.readUInt16BE(offset + 8);
+          offset += 10;
+          if (rtype === 12 && offset + rdlen <= msg.length) {
+            const ptrDec = decodeDnsName(msg, offset);
+            if (ptrDec?.name) {
+              finish(ptrDec.name.replace(/\.+$/, ''));
+              return;
+            }
+          }
+          offset += rdlen;
+        }
+      } catch {
+        // Ignore malformed packet
+      }
+    });
+
+    try {
+      sock.send(query, 5353, ip, (err) => {
+        if (err) finish(null);
+      });
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function discoverLanHostname(ip: string): Promise<string | null> {
+  const [rdns, mdns] = await Promise.all([
+    Promise.race([
+      dns.reverse(ip).then((res) => res[0] ?? null).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 350)),
+    ]),
+    queryMdnsPtr(ip, 350),
+  ]);
+  const direct = (mdns || rdns || '').replace(/\.+$/, '').trim();
+  if (direct) return direct;
+
+  if (process.platform === 'linux') {
+    try {
+      const { stdout } = await execFileAsync('avahi-resolve', ['-a', ip], { timeout: 350 });
+      const parts = stdout.trim().split(/\s+/);
+      if (parts.length >= 2 && parts[1]) {
+        return parts[1].replace(/\.+$/, '');
+      }
+    } catch {
+      // Avahi CLI optional
+    }
+  }
+  return null;
+}
+
+async function probePortBatch(
+  ip: string,
+  ports: number[],
+  concurrency: number,
+  timeoutMs: number,
+  collectAll = false
+): Promise<{
+  openPorts: Array<{ port: number; service: string; latencyMs: number | null; banner?: string }>;
+  allResults: Array<{ port: number; open: boolean; latencyMs: number | null; banner?: string }>;
+  alive: boolean;
+  minLatency: number | null;
+}> {
+  const openPorts: Array<{ port: number; service: string; latencyMs: number | null; banner?: string }> = [];
+  const allResults: Array<{ port: number; open: boolean; latencyMs: number | null; banner?: string }> = [];
+  let alive = false;
+  let minLatency: number | null = null;
+  let cursor = 0;
+
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, ports.length)) }, async () => {
+    while (cursor < ports.length) {
+      const idx = cursor;
+      cursor += 1;
+      const port = ports[idx];
+      const res = await probeLanPort(ip, port, timeoutMs);
+      if (res.alive) {
+        alive = true;
+        if (res.latencyMs !== null && (minLatency === null || res.latencyMs < minLatency)) {
+          minLatency = res.latencyMs;
+        }
+      }
+      if (res.open) {
+        openPorts.push({
+          port: res.port,
+          service: PORT_SERVICE_NAMES[res.port] ?? 'tcp',
+          latencyMs: res.latencyMs,
+          banner: res.banner,
+        });
+      }
+      if (collectAll) {
+        allResults.push({
+          port: res.port,
+          open: res.open,
+          latencyMs: res.open ? res.latencyMs : null,
+          banner: res.banner,
+        });
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  openPorts.sort((a, b) => a.port - b.port);
+  if (collectAll) {
+    allResults.sort((a, b) => a.port - b.port);
+  }
+  return { openPorts, allResults, alive, minLatency };
+}
+
+async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
+  const startedAt = Date.now();
+  const match = cidrInput.trim().match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/);
+  if (!match) {
+    throw new Error('CIDR must be in IPv4 format such as 192.168.1.0/24.');
+  }
+  const baseIp = match[1];
+  const prefix = Number(match[2]);
+  if (!net.isIPv4(baseIp) || prefix < 16 || prefix > 30) {
+    throw new Error('CIDR prefix must be between /16 and /30.');
+  }
+  if (isMetadataOrUnsafeIp(baseIp)) {
+    throw new Error('Link-local metadata and multicast ranges cannot be scanned.');
+  }
+
+  // Clamp scan window to at most /24 (254 host addresses) around baseIp so sweeps complete quickly
+  const effectivePrefix = Math.max(24, prefix);
+  const maskInt = (~0 << (32 - effectivePrefix)) >>> 0;
+  const networkInt = (ipv4ToInt(baseIp) & maskInt) >>> 0;
+  const hostCount = Math.min(254, (1 << (32 - effectivePrefix)) - 2);
+  const normalizedCidr = `${intToIpv4(networkInt)}/${effectivePrefix}`;
+
+  const targetIps: string[] = [];
+  for (let i = 1; i <= hostCount; i += 1) {
+    const candidate = intToIpv4((networkInt + i) >>> 0);
+    if (!isMetadataOrUnsafeIp(candidate)) {
+      targetIps.push(candidate);
+    }
+  }
+
+  const localInterfaces = getLocalInterfaces();
+  const localIps = new Set(localInterfaces.map((iface) => iface.address));
+  const localHostname = os.hostname();
+  const ports = requestedPorts.length > 0 ? requestedPorts : [22, 80, 443, 445, 3389, 8080];
+  const discoveryPorts = [22, 80, 443, 445, 3389, 5555, 5900, 62078];
+  const localIsLaptop = await isLocalMachineLaptop();
+
+  const hostState = new Map<
+    string,
+    {
+      openPorts: Array<{ port: number; service: string; latencyMs: number | null; banner?: string }>;
+      aliveViaTcp: boolean;
+      minLatency: number | null;
+    }
+  >();
+
+  // Phase 1: Fast host reachability discovery across the subnet (ARP + quick TCP RST/connect check)
+  const batchSize = 48;
+  for (let i = 0; i < targetIps.length; i += batchSize) {
+    const batch = targetIps.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (ip) => {
+        const quick = await Promise.all(discoveryPorts.map((p) => probeLanPort(ip, p, 240)));
+        const latencies = quick.map((r) => r.latencyMs).filter((ms): ms is number => ms !== null);
+        const minLatency = latencies.length > 0 ? Math.min(...latencies) : null;
+        if (quick.some((r) => r.alive)) {
+          hostState.set(ip, {
+            openPorts: [],
+            aliveViaTcp: true,
+            minLatency,
+          });
+        }
+      })
+    );
+  }
+
+  // Re-read ARP cache after Phase 1 probes populate fresh neighbor entries
+  const arpAfter = await readArpNeighbors();
+  const discoveredIps = new Set<string>();
+  for (const ip of targetIps) {
+    if (hostState.has(ip) || arpAfter.has(ip) || localIps.has(ip)) {
+      discoveredIps.add(ip);
+    }
+  }
+
+  const orderedIps = Array.from(discoveredIps).sort((a, b) => ipv4ToInt(a) - ipv4ToInt(b));
+
+  // Phase 2: Deep port sweep ONLY on discovered live hosts using bounded concurrency
+  const portTimeout = ports.length > 1024 ? 170 : 250;
+  const portConcurrency = ports.length > 1024 ? 220 : 64;
+  for (const ip of orderedIps) {
+    const scanRes = await probePortBatch(ip, ports, portConcurrency, portTimeout, false);
+    const prev = hostState.get(ip);
+    hostState.set(ip, {
+      openPorts: scanRes.openPorts,
+      aliveViaTcp: Boolean(prev?.aliveViaTcp || scanRes.alive),
+      minLatency: scanRes.minLatency ?? prev?.minLatency ?? null,
+    });
+  }
+
+  const reverseNames = await Promise.all(orderedIps.map((ip) => discoverLanHostname(ip)));
+
+  const hosts = orderedIps.map((ip, idx) => {
+    const state = hostState.get(ip);
+    const mac = arpAfter.get(ip);
+    const vendorInfo = lookupMacVendor(mac);
+    const openPorts = state?.openPorts ?? [];
+    const portNums = new Set(openPorts.map((p) => p.port));
+    const isLocalHost = localIps.has(ip);
+    const lastOctet = Number(ip.split('.')[3]);
+    const isGateway = !isLocalHost && (lastOctet === 1 || lastOctet === 254);
+
+    const rdns = reverseNames[idx];
+    const hostname = isLocalHost
+      ? localHostname
+      : rdns || (isGateway ? `gateway-${ip.split('.').slice(2).join('-')}` : `host-${ip.split('.').slice(2).join('-')}`);
+    const hostLower = hostname.toLowerCase();
+
+    const hasServerOrDesktopPort =
+      portNums.has(22) ||
+      portNums.has(80) ||
+      portNums.has(443) ||
+      portNums.has(139) ||
+      portNums.has(445) ||
+      portNums.has(3389) ||
+      portNums.has(5432) ||
+      portNums.has(3306) ||
+      portNums.has(6379) ||
+      portNums.has(27017) ||
+      portNums.has(8080) ||
+      portNums.has(3000);
+    const hasIotPort = portNums.has(9100) || portNums.has(631) || portNums.has(1883);
+    const hasDatabasePort = portNums.has(5432) || portNums.has(3306) || portNums.has(6379) || portNums.has(27017);
+    const hasWebServerPair = portNums.has(80) && portNums.has(443);
+    const phoneNameRegex =
+      /(iphone|ipad|pixel|galaxy|android|oneplus|xiaomi|redmi|poco|moto|motorola|huawei|honor|oppo|vivo|realme|\bphone\b|\bmobile\b|\bsm-[gsafn]\d)/i;
+    const laptopNameRegex =
+      /(macbook|mbp|mba|laptop|notebook|thinkpad|ideapad|yoga|xps|latitude|inspiron|elitebook|probook|pavilion|envy|spectre|zenbook|vivobook|zephyrus|chromebook|surface|framework|matebook|\bgram\b)/i;
+    const desktopMacRegex = /(imac|mac-mini|macmini|mac-studio|mac-pro)/i;
+    const desktopPcRegex = /(desktop|tower|optiplex|workstation|server|nas|proxmox|homelab|docker|k8s|\bpi\b|raspberry)/i;
+
+    let role: 'router' | 'database' | 'server' | 'workstation' | 'laptop' | 'phone' | 'access_point' | 'storage' | 'iot' = 'workstation';
+    let osGuess: 'linux' | 'windows' | 'macos' | 'ios' | 'android' | 'embedded' | 'unknown' = 'unknown';
+    let osVersion: string | undefined = isLocalHost ? `${os.type()} ${os.release().split('.')[0]}` : undefined;
+
+    if (isGateway || (portNums.has(53) && (portNums.has(80) || portNums.has(443)))) {
+      role = 'router';
+      osGuess = 'embedded';
+    } else if (!isLocalHost && (portNums.has(62078) || /\b(iphone|ipad)\b|iphone|ipad/i.test(hostLower))) {
+      role = 'phone';
+      osGuess = 'ios';
+      osVersion = portNums.has(62078) ? 'iOS (Lockdownd)' : 'iOS';
+    } else if (!isLocalHost && (portNums.has(5555) || phoneNameRegex.test(hostLower))) {
+      role = 'phone';
+      osGuess = 'android';
+      osVersion = portNums.has(5555) ? 'Android (ADB Wi-Fi)' : 'Android';
+    } else if (!isLocalHost && vendorInfo?.category === 'android_mobile' && !hasServerOrDesktopPort && !hasIotPort) {
+      role = 'phone';
+      osGuess = 'android';
+      osVersion = `${vendorInfo.vendor} Mobile`;
+    } else if (!isLocalHost && vendorInfo?.isRandomizedMac && !hasServerOrDesktopPort && !hasIotPort) {
+      role = 'phone';
+      osGuess = 'unknown';
+      osVersion = 'Private Wi-Fi MAC';
+    } else if (isLocalHost && localIsLaptop) {
+      role = 'laptop';
+    } else if (!isLocalHost && laptopNameRegex.test(hostLower)) {
+      role = 'laptop';
+      if (/macbook|mbp|mba/.test(hostLower) || vendorInfo?.category === 'apple') {
+        osGuess = 'macos';
+        osVersion = 'Apple macOS';
+      } else if (/chromebook/.test(hostLower)) {
+        osGuess = 'linux';
+        osVersion = 'ChromeOS / Linux';
+      }
+    } else if (!isLocalHost && vendorInfo?.category === 'apple' && !desktopMacRegex.test(hostLower) && !hasDatabasePort && !hasWebServerPair) {
+      role = 'laptop';
+      osGuess = 'macos';
+      osVersion = 'Apple macOS';
+    } else if (
+      !isLocalHost &&
+      vendorInfo?.category === 'laptop_oem' &&
+      !desktopPcRegex.test(hostLower) &&
+      !hasDatabasePort &&
+      !hasIotPort &&
+      !hasWebServerPair
+    ) {
+      role = 'laptop';
+    } else if (hasDatabasePort) {
+      role = 'database';
+    } else if (hasIotPort || (vendorInfo?.category === 'iot' && !hasServerOrDesktopPort)) {
+      role = 'iot';
+      osGuess = 'embedded';
+    } else if ((portNums.has(445) || portNums.has(3389)) && !portNums.has(80) && !portNums.has(443) && !portNums.has(22)) {
+      role = 'workstation';
+    } else if (portNums.has(22) || portNums.has(80) || portNums.has(443) || portNums.has(8080) || portNums.has(3000)) {
+      role = 'server';
+    }
+
+    if (osGuess === 'unknown') {
+      if (isLocalHost) {
+        osGuess = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
+      } else if (portNums.has(445) || portNums.has(3389) || portNums.has(139)) {
+        osGuess = 'windows';
+      } else if (vendorInfo?.category === 'apple' || portNums.has(548)) {
+        osGuess = 'macos';
+      } else if (portNums.has(22)) {
+        osGuess = 'linux';
+      } else if (portNums.has(9100)) {
+        osGuess = 'embedded';
+      }
+    }
+
+    const detectionMethod: 'arp' | 'tcp' | 'arp+tcp' | 'local' = isLocalHost
+      ? 'local'
+      : mac && state?.aliveViaTcp
+        ? 'arp+tcp'
+        : mac
+          ? 'arp'
+          : 'tcp';
+
+    return {
+      ip,
+      hostname,
+      mac,
+      vendor: vendorInfo?.vendor,
+      latencyMs: isLocalHost ? 0.1 : state?.minLatency ?? null,
+      isLocalHost,
+      isGateway,
+      role,
+      os: osGuess,
+      osVersion,
+      openPorts,
+      detectionMethod,
+    };
+  });
+
+  const gatewayIp = hosts.find((h) => h.isGateway)?.ip;
+  const localIp = hosts.find((h) => h.isLocalHost)?.ip ?? localInterfaces[0]?.address;
+
+  return {
+    cidr: normalizedCidr,
+    localIp,
+    gatewayIp,
+    scannedCount: targetIps.length,
+    totalPortsScanned: ports.length,
+    durationMs: Date.now() - startedAt,
+    hosts,
+  };
+}
+
+function checkTcpPort(ip: string, port: number, timeoutMs = 1800): Promise<{ port: number; open: boolean; latencyMs: number | null; banner?: string }> {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let settled = false;
+    let banner = '';
+
+    const socket = net.createConnection({ host: ip, port, timeout: timeoutMs });
+
+    const finish = (open: boolean) => {
+      if (settled) return;
+      settled = true;
+      const elapsed = Date.now() - started;
+      socket.destroy();
+      resolve({
+        port,
+        open,
+        latencyMs: open ? elapsed : null,
+        banner: banner ? banner.slice(0, 120) : undefined,
+      });
+    };
+
+    socket.on('connect', () => {
+      // Brief wait for spontaneous banners like SSH/SMTP, otherwise close quickly
+      setTimeout(() => finish(true), 120);
+    });
+
+    socket.on('data', (chunk) => {
+      banner += chunk.toString('utf8').replace(/[\r\n]+/g, ' ').trim();
+      finish(true);
+    });
+
+    socket.on('timeout', () => finish(false));
+    socket.on('error', () => finish(false));
+  });
+}
+
+function inspectTlsCert(ip: string, servername: string, port = 443): Promise<{ subject?: string; issuer?: string; validTo?: string; protocol?: string } | null> {
+  return new Promise((resolve) => {
+    const socket = tls.connect(
+      {
+        host: ip,
+        port,
+        servername: net.isIP(servername) ? undefined : servername,
+        timeout: 2200,
+        rejectUnauthorized: false,
+      },
+      () => {
+        try {
+          const cert = socket.getPeerCertificate();
+          const protocol = socket.getProtocol() ?? undefined;
+          socket.end();
+          if (!cert || Object.keys(cert).length === 0) {
+            resolve(null);
+            return;
+          }
+          resolve({
+            subject: typeof cert.subject?.CN === 'string' ? cert.subject.CN : undefined,
+            issuer: typeof cert.issuer?.O === 'string' ? cert.issuer.O : typeof cert.issuer?.CN === 'string' ? cert.issuer.CN : undefined,
+            validTo: typeof cert.valid_to === 'string' ? cert.valid_to : undefined,
+            protocol,
+          });
+        } catch {
+          socket.destroy();
+          resolve(null);
+        }
+      }
+    );
+    socket.on('timeout', () => {
+      socket.destroy();
+      resolve(null);
+    });
+    socket.on('error', () => {
+      socket.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function isAllowedApiOrigin(originHeader: string | undefined, reqHostHeader: string | undefined): boolean {
+  if (!originHeader) return true;
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (reqHostHeader && parsed.host.toLowerCase() === reqHostHeader.toLowerCase()) {
+      return true;
+    }
+    if (['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname.toLowerCase())) {
+      return true;
+    }
+    if (parsed.protocol === 'https:' && /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(parsed.hostname)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const probeRateBuckets = new Map<string, number[]>();
+const PROBE_RATE_WINDOW_MS = 60_000;
+const PROBE_RATE_MAX = 30;
+let activeHeavyScanCount = 0;
+
+function checkProbeRateLimit(req: Request): boolean {
+  const clientKey = req.socket.remoteAddress ?? 'local';
+  const now = Date.now();
+  const prev = (probeRateBuckets.get(clientKey) ?? []).filter((ts) => now - ts < PROBE_RATE_WINDOW_MS);
+  if (prev.length >= PROBE_RATE_MAX) {
+    probeRateBuckets.set(clientKey, prev);
+    return false;
+  }
+  prev.push(now);
+  probeRateBuckets.set(clientKey, prev);
+  if (probeRateBuckets.size > 512) {
+    probeRateBuckets.clear();
+  }
+  return true;
+}
+
+async function createServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  const httpServer = http.createServer(app);
+  app.use(express.json({ limit: '64kb' }));
+
+  // Baseline browser & API security headers (without X-Frame-Options so preview iframe continues working)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // Cross-site request & content-type guard on API routes
+  app.use('/api', (req, res, next) => {
+    const secFetchSite = req.headers['sec-fetch-site'];
+    const isDownloadGet = req.method === 'GET' && req.path === '/download/linux-bundle.tar.gz';
+    if (!isDownloadGet && secFetchSite === 'cross-site') {
+      res.status(403).json({ error: 'Cross-site API access is blocked.' });
+      return;
+    }
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const reqHost = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+    if (!isAllowedApiOrigin(origin, reqHost)) {
+      res.status(403).json({ error: 'Untrusted request origin.' });
+      return;
+    }
+    if (req.method === 'POST' && !req.is('application/json')) {
+      res.status(415).json({ error: 'Requests must use Content-Type: application/json.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/capabilities', (req: Request, res: Response) => {
+    const permitted = isLocalScanPermitted(req);
+    res.json({
+      localLanScan: permitted,
+      hostname: permitted ? os.hostname() : undefined,
+      interfaces: permitted ? getLocalInterfaces() : [],
+    });
+  });
+
+  app.get('/api/download/linux-bundle.tar.gz', async (req: Request, res: Response) => {
+    const candidates = [
+      'dist',
+      'desktop',
+      'public',
+      'src',
+      'index.html',
+      'package.json',
+      'tsconfig.json',
+      'vite.config.ts',
+      'server.ts',
+      'install-linux.sh',
+    ];
+    const items: string[] = [];
+    for (const item of candidates) {
+      try {
+        await fs.access(path.join(__dirname, item));
+        items.push(item);
+      } catch {
+        // Skip optional paths not present
+      }
+    }
+
+    if (items.length === 0) {
+      res.status(404).json({ error: 'Bundle files not found.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/gzip');
+    res.setHeader('Content-Disposition', 'attachment; filename="fyxor-netmap-linux.tar.gz"');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const tarProc = spawn(
+      'tar',
+      [
+        '--exclude=node_modules',
+        '--exclude=release',
+        '--exclude=dev-dist',
+        '--exclude=.git',
+        '--exclude=.env',
+        '--exclude=.env.*',
+        '--exclude=*.log',
+        '-czf',
+        '-',
+        ...items,
+      ],
+      { cwd: __dirname }
+    );
+
+    tarProc.stdout.pipe(res);
+
+    tarProc.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to package Linux installer archive.' });
+      } else {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        tarProc.kill();
+      }
+    });
+  });
+
+  app.use('/api/probe', (req, res, next) => {
+    if (!checkProbeRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many probe requests. Please wait a moment and try again.' });
+      return;
+    }
+    next();
+  });
+
+  app.post('/api/probe/lan', async (req: Request, res: Response) => {
+    if (!isLocalScanPermitted(req)) {
+      res.status(403).json({
+        error:
+          'Local LAN scanning is unavailable from the hosted cloud server. Run the FyxOr Local Scanner Agent or Desktop App on your machine.',
+      });
+      return;
+    }
+
+    if (activeHeavyScanCount >= 1) {
+      res.status(429).json({ error: 'A local network scan is already running. Please wait for it to finish.' });
+      return;
+    }
+
+    res.setTimeout(0);
+    activeHeavyScanCount += 1;
+
+    try {
+      const cidr = typeof req.body?.cidr === 'string' ? req.body.cidr.trim() : '';
+      const defaultPorts = [22, 53, 80, 139, 443, 445, 3389, 5432, 8080, 9100];
+      const ports = parsePortSpec(req.body?.portRange ?? req.body?.ports, defaultPorts, 65535);
+
+      const scan = await scanLocalSubnet(cidr, ports);
+      res.json(scan);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Local subnet scan failed.';
+      res.status(400).json({ error: message });
+    } finally {
+      activeHeavyScanCount = Math.max(0, activeHeavyScanCount - 1);
+    }
+  });
+
+  app.post('/api/probe/dns', async (req: Request, res: Response) => {
+    try {
+      const allowLocal = isLocalScanPermitted(req);
+      const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+      const resolved = await resolveTarget(target, allowLocal);
+
+      const records: {
+        a: string[];
+        aaaa: string[];
+        mx: Array<{ exchange: string; priority: number }>;
+        ns: string[];
+        ptr: string[];
+        txt: string[];
+      } = {
+        a: [],
+        aaaa: [],
+        mx: [],
+        ns: [],
+        ptr: [],
+        txt: [],
+      };
+
+      if (net.isIP(resolved.hostname)) {
+        if (net.isIPv4(resolved.hostname)) records.a = [resolved.hostname];
+        else records.aaaa = [resolved.hostname];
+        records.ptr = await dns.reverse(resolved.hostname).catch(() => []);
+      } else {
+        const [a, aaaa, mx, ns, txt, ptr] = await Promise.all([
+          dns.resolve4(resolved.hostname).catch(() => []),
+          dns.resolve6(resolved.hostname).catch(() => []),
+          dns.resolveMx(resolved.hostname).catch(() => []),
+          dns.resolveNs(resolved.hostname).catch(() => []),
+          dns.resolveTxt(resolved.hostname).catch(() => [] as string[][]),
+          dns.reverse(resolved.ip).catch(() => []),
+        ]);
+        records.a = a.filter((ip) => (allowLocal ? !isMetadataOrUnsafeIp(ip) : !isPrivateOrReservedIp(ip)));
+        records.aaaa = aaaa.filter((ip) => (allowLocal ? !isMetadataOrUnsafeIp(ip) : !isPrivateOrReservedIp(ip)));
+        records.mx = mx.slice(0, 8);
+        records.ns = ns.slice(0, 8);
+        records.ptr = ptr.slice(0, 4);
+        records.txt = txt.slice(0, 6).map((chunks) => chunks.join(''));
+      }
+
+      res.json({
+        target: resolved.hostname,
+        primaryIp: resolved.ip,
+        family: resolved.family,
+        records,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'DNS lookup failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/probe/host', async (req: Request, res: Response) => {
+    let acquiredHeavySlot = false;
+    try {
+      const allowLocal = isLocalScanPermitted(req);
+      const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+      const maxPorts = allowLocal ? 65535 : 2048;
+      const ports = parsePortSpec(req.body?.portRange ?? req.body?.ports, [22, 53, 80, 443, 8080, 8443], maxPorts);
+
+      if (ports.length === 0) {
+        res.status(400).json({ error: 'At least one valid port (1–65535) is required.' });
+        return;
+      }
+
+      if (ports.length > 500) {
+        if (activeHeavyScanCount >= 1) {
+          res.status(429).json({ error: 'Another wide port scan is already in progress. Please wait.' });
+          return;
+        }
+        activeHeavyScanCount += 1;
+        acquiredHeavySlot = true;
+      }
+
+      if (ports.length > 100) {
+        res.setTimeout(0);
+      }
+
+      const resolved = await resolveTarget(target, allowLocal);
+      const collectAll = ports.length <= 100;
+      const batchRes =
+        ports.length <= 20
+          ? {
+              allResults: await Promise.all(ports.map((port) => checkTcpPort(resolved.ip, port, 1800))),
+              alive: false,
+            }
+          : await probePortBatch(
+              resolved.ip,
+              ports,
+              allowLocal ? 220 : 64,
+              ports.length > 1024 ? (allowLocal ? 175 : 550) : allowLocal ? 240 : 750,
+              collectAll
+            );
+
+      const portResults =
+        ports.length <= 20
+          ? batchRes.allResults
+          : collectAll
+            ? batchRes.allResults
+            : (batchRes as { openPorts: Array<{ port: number; service: string; latencyMs: number | null; banner?: string }> }).openPorts.map(
+                (p) => ({
+                  port: p.port,
+                  open: true,
+                  latencyMs: p.latencyMs,
+                  banner: p.banner,
+                })
+              );
+
+      const openHttps = portResults.find((p) => p.port === 443 && p.open);
+      const tlsInfo = openHttps ? await inspectTlsCert(resolved.ip, resolved.hostname, 443) : null;
+
+      let httpServerHeader: string | undefined;
+      let httpStatus: number | undefined;
+      if (openHttps || portResults.some((p) => p.port === 80 && p.open)) {
+        const isHttps = Boolean(openHttps);
+        try {
+          const mod = isHttps ? await import('node:https') : await import('node:http');
+          const httpMeta = await new Promise<{ status?: number; server?: string }>((resolveHttp) => {
+            const reqHead = mod.request(
+              {
+                host: resolved.ip,
+                port: isHttps ? 443 : 80,
+                path: '/',
+                method: 'HEAD',
+                timeout: 2000,
+                servername: isHttps && !net.isIP(resolved.hostname) ? resolved.hostname : undefined,
+                rejectUnauthorized: false,
+                headers: {
+                  Host: resolved.hostname,
+                },
+              },
+              (resp) => {
+                const srv = resp.headers['server'];
+                resolveHttp({
+                  status: resp.statusCode,
+                  server: typeof srv === 'string' ? srv.slice(0, 128) : undefined,
+                });
+                resp.resume();
+              }
+            );
+            reqHead.on('timeout', () => {
+              reqHead.destroy();
+              resolveHttp({});
+            });
+            reqHead.on('error', () => {
+              reqHead.destroy();
+              resolveHttp({});
+            });
+            reqHead.end();
+          });
+          httpStatus = httpMeta.status;
+          httpServerHeader = httpMeta.server;
+        } catch {
+          // Ignore HTTP header failure when TCP was already measured
+        }
+      }
+
+      const openLatencies = portResults.filter((r) => r.open && r.latencyMs !== null).map((r) => r.latencyMs as number);
+      const avgLatencyMs =
+        openLatencies.length > 0
+          ? Math.round(openLatencies.reduce((acc, v) => acc + v, 0) / openLatencies.length)
+          : null;
+
+      res.json({
+        target: resolved.hostname,
+        ip: resolved.ip,
+        reachable: openLatencies.length > 0 || batchRes.alive,
+        avgLatencyMs,
+        ports: portResults,
+        tls: tlsInfo,
+        http: httpStatus ? { status: httpStatus, server: httpServerHeader } : null,
+        totalPortsScanned: ports.length,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Host probe failed.';
+      res.status(400).json({ error: message });
+    } finally {
+      if (acquiredHeavySlot) {
+        activeHeavyScanCount = Math.max(0, activeHeavyScanCount - 1);
+      }
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    const id = el.getAttribute('data-vite-dev-id');
+    if (id) sheetsMap.set(id, el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    const id = el.getAttribute('data-vite-dev-id');
+    if (id) linkSheetsMap.set(id, el);
+  });
+}
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  if (typeof document === 'undefined' || linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => {
+        lastInsertedStyle = undefined;
+      }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (typeof document === 'undefined') return;
+  if (linkSheetsMap.has(id)) {
+    document
+      .querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]')
+      .forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    decline: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+const BaseHTMLElement = typeof HTMLElement !== 'undefined' ? HTMLElement : class {};
+export class ErrorOverlay extends BaseHTMLElement {}
+`);
+    });
+
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Catch JSON parse or unexpected server errors without leaking stack traces
+  app.use((err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    res.status(500).json({ error: 'Internal server error.' });
+  });
+
+  httpServer.listen(PORT, BIND_HOST, () => {
+    console.log(`FyxOr NetMap server listening on http://${BIND_HOST}:${PORT}`);
+  });
+}
+
+createServer();

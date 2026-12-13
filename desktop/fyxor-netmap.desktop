@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FyxOr NetMap
+GenericName=Network Topology Mapper
+Comment=Interactive network topology mapper, host discovery console, and service inspector
+Exec=fyxor-netmap %U
+Icon=fyxor-netmap
+Terminal=false
+Categories=Network;System;Utility;
+StartupNotify=true
+StartupWMClass=FyxOr NetMap

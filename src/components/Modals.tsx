@@ -1,0 +1,400 @@
+import React, { useState } from 'react';
+import { Check, Copy, Download, MonitorDown, Terminal, X } from 'lucide-react';
+import type { DeviceRole, NetworkNode, NodeStatus, OsFamily, TopologyMap } from '../types/network';
+import { OS_LABELS, ROLE_LABELS } from './DeviceIcon';
+import { deriveSubnetFromIp, exportTopologyAsMarkdown, exportTopologyAsSvg } from '../utils/parsers';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+
+interface AddHostModalProps {
+  existingNodes: NetworkNode[];
+  onClose: () => void;
+  onAddHost: (node: NetworkNode, connectToNodeId?: string) => void;
+}
+
+export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModalProps) {
+  const [hostname, setHostname] = useState('app-node-01');
+  const [ip, setIp] = useState('10.20.0.80');
+  const [subnet, setSubnet] = useState('');
+  const [role, setRole] = useState<DeviceRole>('server');
+  const [os, setOs] = useState<OsFamily>('linux');
+  const [status, setStatus] = useState<NodeStatus>('up');
+  const [portsRaw, setPortsRaw] = useState('22/ssh, 443/https');
+  const [parentId, setParentId] = useState(existingNodes[0]?.id ?? '');
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const services = portsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const [portStr, svcName] = entry.split('/');
+        const port = Number(portStr);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+        return {
+          port,
+          protocol: 'tcp' as const,
+          service: svcName?.trim() || 'tcp',
+          state: 'open' as const,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const parent = existingNodes.find((n) => n.id === parentId);
+    const node: NetworkNode = {
+      id: `host-${Date.now()}`,
+      hostname: hostname.trim() || ip.trim(),
+      ip: ip.trim(),
+      subnet: subnet.trim() || deriveSubnetFromIp(ip.trim()),
+      role,
+      os,
+      status,
+      services,
+      x: parent ? parent.x + Math.round((Math.random() - 0.5) * 200) : 600,
+      y: parent ? parent.y + 130 : 340,
+    };
+    onAddHost(node, parentId || undefined);
+    onClose();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between">
+          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+            Add Host to Topology
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 text-sm">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Hostname
+              </label>
+              <input
+                type="text"
+                required
+                value={hostname}
+                onChange={(e) => setHostname(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                IP Address
+              </label>
+              <input
+                type="text"
+                required
+                value={ip}
+                onChange={(e) => setIp(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Role
+              </label>
+              <select
+                value={role}
+                onChange={(e) => setRole(e.target.value as DeviceRole)}
+                className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+              >
+                {(Object.keys(ROLE_LABELS) as DeviceRole[]).map((r) => (
+                  <option key={r} value={r}>
+                    {ROLE_LABELS[r]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                OS
+              </label>
+              <select
+                value={os}
+                onChange={(e) => setOs(e.target.value as OsFamily)}
+                className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+              >
+                {(Object.keys(OS_LABELS) as OsFamily[]).map((o) => (
+                  <option key={o} value={o}>
+                    {OS_LABELS[o]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Status
+              </label>
+              <select
+                value={status}
+                onChange={(e) => setStatus(e.target.value as NodeStatus)}
+                className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+              >
+                <option value="up">Up</option>
+                <option value="degraded">Degraded</option>
+                <option value="down">Down</option>
+                <option value="unknown">Unknown</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Subnet (optional)
+              </label>
+              <input
+                type="text"
+                value={subnet}
+                onChange={(e) => setSubnet(e.target.value)}
+                placeholder="Auto from IP"
+                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Connect Uplink To
+              </label>
+              <select
+                value={parentId}
+                onChange={(e) => setParentId(e.target.value)}
+                className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+              >
+                <option value="">None (Standalone)</option>
+                {existingNodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.hostname} ({n.ip})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Open Ports (comma-separated)
+            </label>
+            <input
+              type="text"
+              value={portsRaw}
+              onChange={(e) => setPortsRaw(e.target.value)}
+              placeholder="22/ssh, 80/http, 443/https"
+              className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-xs"
+            />
+          </div>
+
+          <div className="pt-2 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 text-xs font-medium cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="h-9 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium cursor-pointer"
+            >
+              Add Host
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+interface ExportModalProps {
+  map: TopologyMap;
+  isDark: boolean;
+  onClose: () => void;
+  onResetWorkspace: () => void;
+}
+
+export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportModalProps) {
+  const [copied, setCopied] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const { isInstallable, isInstalled, install } = usePWAInstall();
+
+  const downloadBlob = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const slug =
+    map.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || 'fyxor-topology';
+
+  const handleCopyJson = async () => {
+    await navigator.clipboard.writeText(JSON.stringify(map, null, 2));
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  const linuxInstallCmd =
+    'mkdir -p ~/fyxor-netmap && tar -xzf ~/Downloads/fyxor-netmap-linux.tar.gz -C ~/fyxor-netmap && cd ~/fyxor-netmap && ./install-linux.sh';
+  const desktopEntryContent = `[Desktop Entry]
+Type=Application
+Name=FyxOr NetMap
+GenericName=Network Topology Mapper
+Comment=Interactive network topology mapper, host discovery console, and service inspector
+Exec=fyxor-netmap %U
+Icon=fyxor-netmap
+Terminal=false
+Categories=Network;System;Utility;
+StartupNotify=true
+StartupWMClass=FyxOr NetMap
+`;
+
+  const handleCopyLinuxCmd = async () => {
+    await navigator.clipboard.writeText(linuxInstallCmd);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 1800);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Export Topology
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {map.name} · {map.nodes.length} hosts
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3">
+          <button
+            type="button"
+            onClick={() => downloadBlob(exportTopologyAsSvg(map, isDark), `${slug}.svg`, 'image/svg+xml')}
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium cursor-pointer"
+          >
+            <span>Vector Diagram (SVG)</span>
+            <Download className="w-4 h-4 text-slate-500" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadBlob(JSON.stringify(map, null, 2), `${slug}.json`, 'application/json')}
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium cursor-pointer"
+          >
+            <span>FyxOr NetMap Topology Data (JSON)</span>
+            <Download className="w-4 h-4 text-slate-500" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadBlob(exportTopologyAsMarkdown(map), `${slug}-inventory.md`, 'text/markdown')}
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium cursor-pointer"
+          >
+            <span>Host Inventory Report (Markdown)</span>
+            <Download className="w-4 h-4 text-slate-500" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopyJson}
+            className="w-full h-11 px-4 rounded-lg bg-slate-900 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 hover:bg-slate-800 text-white flex items-center justify-center gap-2 text-sm font-medium cursor-pointer"
+          >
+            {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+            {copied ? 'Copied JSON to Clipboard' : 'Copy Topology JSON'}
+          </button>
+
+          <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 space-y-2.5">
+            <div className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+              Linux Desktop App (Local LAN Scanning)
+            </div>
+
+            <a
+              href="/api/download/linux-bundle.tar.gz"
+              download="fyxor-netmap-linux.tar.gz"
+              className="w-full h-10 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 flex items-center justify-between text-xs font-medium"
+            >
+              <span>Download Local Linux Installer (.tar.gz)</span>
+              <Download className="w-4 h-4" />
+            </a>
+
+            <button
+              type="button"
+              onClick={handleCopyLinuxCmd}
+              className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 flex items-center justify-between text-xs font-mono text-slate-700 dark:text-zinc-300 cursor-pointer"
+            >
+              <span className="truncate flex items-center gap-2">
+                <Terminal className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                {copiedCmd ? 'Copied terminal install command!' : linuxInstallCmd}
+              </span>
+              {copiedCmd ? <Check className="w-3.5 h-3.5 shrink-0 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 shrink-0 text-slate-500" />}
+            </button>
+
+            {isInstallable && !isInstalled && (
+              <button
+                type="button"
+                onClick={install}
+                className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 flex items-center justify-between text-xs font-medium cursor-pointer"
+              >
+                <span>Install Browser App Window (PWA)</span>
+                <MonitorDown className="w-4 h-4 text-slate-500" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => downloadBlob(desktopEntryContent, 'fyxor-netmap.desktop', 'application/x-desktop')}
+              className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 flex items-center justify-between text-xs font-medium cursor-pointer"
+            >
+              <span>Linux Launcher Entry (.desktop)</span>
+              <Download className="w-4 h-4 text-slate-500" />
+            </button>
+          </div>
+
+          <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>Changes auto-save in browser storage</span>
+            <button
+              type="button"
+              onClick={() => {
+                onResetWorkspace();
+                onClose();
+              }}
+              className="text-red-600 dark:text-red-400 hover:underline font-medium cursor-pointer"
+            >
+              Reset Presets
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
