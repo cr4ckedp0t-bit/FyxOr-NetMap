@@ -362,9 +362,9 @@ export function buildTopologyWorld(
     const assembly = buildDeviceAssembly(node, sharedDeviceResources);
     assembly.group.position.copy(pos);
 
-    // Orient device subtly inward toward facility center so racks face walkways naturally
+    // Orient device subtly inward toward facility center using pure Y-axis yaw (avoids Euler XYZ (π,0,π) flips for +Z nodes)
     if (pos.lengthSq() > 0.2) {
-      assembly.group.lookAt(0, 0, 0);
+      assembly.group.rotation.set(0, Math.atan2(-pos.x, -pos.z), 0);
     }
 
     root.add(assembly.group);

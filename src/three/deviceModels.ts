@@ -473,17 +473,24 @@ export function buildDeviceAssembly(
 
   group.add(hardware);
 
-  // Floating angled nameplate billboard above hardware so every node is readable while walking
+  // Floating nameplate above hardware with FrontSide front + 180°-rotated back plane so text always reads forward from both sides
   const signTex = trackTex(createDeviceSignTexture(node, shared.isDark, shared.maxAnisotropy));
   const signMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: signTex,
       transparent: true,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     })
   );
-  const signMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(2.45, 1.225)), signMat);
+  const signGeo = trackGeo(new THREE.PlaneGeometry(2.45, 1.225));
+  const signMesh = new THREE.Mesh(signGeo, signMat);
   signMesh.position.set(0, modelHeight + 0.92, 0);
+
+  const backSignMesh = new THREE.Mesh(signGeo, signMat);
+  backSignMesh.position.set(0, 0, -0.006);
+  backSignMesh.rotation.y = Math.PI;
+  backSignMesh.userData.nodeId = node.id;
+  signMesh.add(backSignMesh);
   group.add(signMesh);
 
   // Thin vertical pylon mast connecting device top to nameplate

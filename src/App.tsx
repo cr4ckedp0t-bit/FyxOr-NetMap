@@ -79,6 +79,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>('topology');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
+  const [walkthroughInspectorOpen, setWalkthroughInspectorOpen] = useState(false);
   const [tracedNodeIds, setTracedNodeIds] = useState<string[]>([]);
   const [tracedLinkIds, setTracedLinkIds] = useState<string[]>([]);
   const [showAddHost, setShowAddHost] = useState(false);
@@ -393,36 +394,65 @@ export default function App() {
         )}
 
         {activeView === 'walkthrough' && (
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center bg-slate-100 dark:bg-neutral-950 text-xs text-slate-600 dark:text-zinc-400">
-                Building 3D topology environment...
-              </div>
-            }
-          >
-            <Walkthrough3DView
-              map={activeMap}
-              maps={maps}
-              selectedNodeId={selectedNodeId}
-              isDark={isDark}
-              onSelectMap={(id) => {
-                setActiveMapId(id);
-                setSelectedNodeId(null);
-                setSelectedLinkId(null);
-                setTracedNodeIds([]);
-                setTracedLinkIds([]);
-              }}
-              onSelectNode={(id) => {
-                setSelectedLinkId(null);
-                setSelectedNodeId(id);
-              }}
-              onInspectInTopology={(id) => {
-                setSelectedLinkId(null);
-                setSelectedNodeId(id);
-                setActiveView('topology');
-              }}
-            />
-          </Suspense>
+          <>
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center bg-slate-100 dark:bg-neutral-950 text-xs text-slate-600 dark:text-zinc-400">
+                  Building 3D topology environment...
+                </div>
+              }
+            >
+              <Walkthrough3DView
+                map={activeMap}
+                maps={maps}
+                selectedNodeId={selectedNodeId}
+                inspectorOpen={walkthroughInspectorOpen && Boolean(selectedNode)}
+                isDark={isDark}
+                onSelectMap={(id) => {
+                  setActiveMapId(id);
+                  setSelectedNodeId(null);
+                  setSelectedLinkId(null);
+                  setWalkthroughInspectorOpen(false);
+                  setTracedNodeIds([]);
+                  setTracedLinkIds([]);
+                }}
+                onSelectNode={(id) => {
+                  setSelectedLinkId(null);
+                  setSelectedNodeId(id);
+                  setWalkthroughInspectorOpen(Boolean(id));
+                }}
+                onToggleInspector={(open) => {
+                  setWalkthroughInspectorOpen((prev) => (typeof open === 'boolean' ? open : !prev));
+                }}
+              />
+            </Suspense>
+
+            {walkthroughInspectorOpen && selectedNode && (
+              <HostInspector
+                node={selectedNode}
+                link={null}
+                allNodes={activeMap.nodes}
+                allLinks={activeMap.links}
+                onClose={() => setWalkthroughInspectorOpen(false)}
+                onUpdateNode={handleUpdateNode}
+                onDeleteNode={(id) => {
+                  handleDeleteNode(id);
+                  setWalkthroughInspectorOpen(false);
+                }}
+                onUpdateLink={handleUpdateLink}
+                onDeleteLink={handleDeleteLink}
+                onTracePathToNode={(id) => {
+                  handleTracePath(id);
+                  setActiveView('topology');
+                }}
+                onSelectNode={(id) => {
+                  setSelectedLinkId(null);
+                  setSelectedNodeId(id);
+                  setWalkthroughInspectorOpen(true);
+                }}
+              />
+            )}
+          </>
         )}
 
         {activeView === 'inventory' && (

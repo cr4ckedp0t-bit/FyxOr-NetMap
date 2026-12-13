@@ -7,9 +7,9 @@ import {
   ChevronUp,
   Compass,
   Crosshair,
-  ExternalLink,
   Footprints,
   Orbit,
+  PanelRightOpen,
   RotateCcw,
 } from 'lucide-react';
 import type { NetworkNode, TopologyMap } from '../types/network';
@@ -20,10 +20,11 @@ interface Walkthrough3DViewProps {
   map: TopologyMap;
   maps: TopologyMap[];
   selectedNodeId: string | null;
+  inspectorOpen: boolean;
   isDark: boolean;
   onSelectMap: (mapId: string) => void;
   onSelectNode: (nodeId: string | null) => void;
-  onInspectInTopology: (nodeId: string) => void;
+  onToggleInspector: (open?: boolean) => void;
 }
 
 type CameraMode = 'walk' | 'overview';
@@ -49,10 +50,11 @@ export function Walkthrough3DView({
   map,
   maps,
   selectedNodeId,
+  inspectorOpen,
   isDark,
   onSelectMap,
   onSelectNode,
-  onInspectInTopology,
+  onToggleInspector,
 }: Walkthrough3DViewProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [cameraMode, setCameraMode] = useState<CameraMode>('walk');
@@ -72,6 +74,7 @@ export function Walkthrough3DView({
 
   // Imperative bridge refs for teleporting/resetting from React controls
   const worldRef = useRef<BuiltTopologyWorld | null>(null);
+  const lastMapIdRef = useRef<string | null>(null);
   const teleportTargetRef = useRef<{
     pos: THREE.Vector3;
     yaw: number;
@@ -256,17 +259,20 @@ export function Walkthrough3DView({
     worldRef.current = world;
     scene.add(world.root);
 
-    // Initialize player spawn
+    // Only reset player spawn when switching to a different map; preserve position during live host edits/probes
     const walkState = walkStateRef.current;
-    walkState.pos.copy(world.spawnPosition);
-    walkState.velX = 0;
-    walkState.velZ = 0;
-    walkState.velY = 0;
-    walkState.grounded = true;
-    walkState.yaw = world.spawnYaw;
-    walkState.pitch = -0.05;
-    walkState.bobPhase = 0;
-    teleportTargetRef.current.active = false;
+    if (lastMapIdRef.current !== map.id) {
+      lastMapIdRef.current = map.id;
+      walkState.pos.copy(world.spawnPosition);
+      walkState.velX = 0;
+      walkState.velZ = 0;
+      walkState.velY = 0;
+      walkState.grounded = true;
+      walkState.yaw = world.spawnYaw;
+      walkState.pitch = -0.05;
+      walkState.bobPhase = 0;
+      teleportTargetRef.current.active = false;
+    }
 
     camera.position.copy(walkState.pos);
     camera.rotation.set(walkState.pitch, walkState.yaw, 0, 'YXZ');
@@ -280,6 +286,10 @@ export function Walkthrough3DView({
     orbit.maxDistance = Math.max(65, world.boundsRadius * 2.2);
     orbit.target.set(0, 1.2, 0);
     orbit.enabled = cameraModeRef.current === 'overview';
+    if (orbit.enabled) {
+      camera.position.set(0, Math.max(18, world.boundsRadius * 0.72), world.boundsRadius * 0.95);
+      orbit.update();
+    }
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -375,6 +385,9 @@ export function Walkthrough3DView({
           obj = obj.parent;
         }
         if (obj?.userData.nodeId) {
+          if (document.pointerLockElement === renderer.domElement) {
+            document.exitPointerLock?.();
+          }
           onSelectNodeRef.current(String(obj.userData.nodeId));
           return;
         }
@@ -777,15 +790,29 @@ export function Walkthrough3DView({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onInspectInTopology(selectedNode.id)}
-                    className="ml-auto sm:ml-2 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-slate-900 text-white dark:bg-cyan-500 dark:text-black font-medium hover:opacity-90 cursor-pointer shrink-0"
+                    onClick={() => onToggleInspector(!inspectorOpen)}
+                    className="ml-auto sm:ml-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-900 text-white dark:bg-cyan-500 dark:text-black font-medium hover:opacity-90 cursor-pointer shrink-0"
                   >
-                    Inspect <ExternalLink className="w-3 h-3" />
+                    <PanelRightOpen className="w-3.5 h-3.5" />
+                    {inspectorOpen ? 'Hide Inspector' : 'Inspect Host'}
                   </button>
                 </div>
               ) : (
-                <div className="text-slate-600 dark:text-zinc-400">
-                  Click any 3D server, firewall, router, workstation, laptop, or phone to inspect its interfaces and ports.
+                <div className="flex items-center gap-2.5 text-slate-600 dark:text-zinc-400">
+                  <span>Click any 3D device to open its Host Inspector right here.</span>
+                  {map.nodes.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectNode(map.nodes[0].id);
+                        onToggleInspector(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-neutral-800 font-medium cursor-pointer shrink-0"
+                    >
+                      <PanelRightOpen className="w-3 h-3" />
+                      Open Inspector
+                    </button>
+                  )}
                 </div>
               )}
 
