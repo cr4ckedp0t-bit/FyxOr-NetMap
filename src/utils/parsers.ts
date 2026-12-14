@@ -147,6 +147,30 @@ export function sanitizeImportedTopology(
         typeof sObj.latencyMs === 'number' && Number.isFinite(sObj.latencyMs) && sObj.latencyMs >= 0
           ? Math.round(sObj.latencyMs * 10) / 10
           : undefined;
+      const checkMode =
+        sObj.checkMode === 'http' || sObj.checkMode === 'https' || sObj.checkMode === 'tcp'
+          ? sObj.checkMode
+          : undefined;
+      const httpStatus =
+        typeof sObj.httpStatus === 'number' && Number.isInteger(sObj.httpStatus) && sObj.httpStatus >= 100 && sObj.httpStatus <= 599
+          ? sObj.httpStatus
+          : undefined;
+      const svcLatencyHistory = Array.isArray(sObj.latencyHistory)
+        ? sObj.latencyHistory
+            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+            .slice(-24)
+        : undefined;
+      const svcUptimeChecks =
+        typeof sObj.uptimeChecks === 'number' && Number.isInteger(sObj.uptimeChecks) && sObj.uptimeChecks >= 0
+          ? sObj.uptimeChecks
+          : undefined;
+      const svcUptimeSuccesses =
+        typeof sObj.uptimeSuccesses === 'number' &&
+        Number.isInteger(sObj.uptimeSuccesses) &&
+        sObj.uptimeSuccesses >= 0
+          ? Math.min(sObj.uptimeSuccesses, svcUptimeChecks ?? sObj.uptimeSuccesses)
+          : undefined;
+
       services.push({
         port,
         protocol,
@@ -154,6 +178,14 @@ export function sanitizeImportedTopology(
         version: cleanText(sObj.version, 96) || undefined,
         state,
         latencyMs,
+        monitored: typeof sObj.monitored === 'boolean' ? sObj.monitored : undefined,
+        checkMode,
+        httpStatus,
+        latencyHistory: svcLatencyHistory,
+        uptimeChecks: svcUptimeChecks,
+        uptimeSuccesses: svcUptimeSuccesses,
+        lastChecked: cleanText(sObj.lastChecked, 48) || undefined,
+        lastError: cleanText(sObj.lastError, 160) || undefined,
       });
     }
 

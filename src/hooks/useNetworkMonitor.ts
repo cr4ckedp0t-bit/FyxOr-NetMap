@@ -5,9 +5,12 @@ import type {
   MonitorConfig,
   MonitorEvent,
   MonitorHostResult,
+  MonitorPortResult,
   MonitorTargetRequest,
   NetworkNode,
   NodeStatus,
+  ServiceCheckMode,
+  ServicePort,
   TopologyMap,
 } from '../types/network';
 import { LOCAL_AGENT_URL } from '../utils/lanAgentScript';
@@ -22,6 +25,8 @@ const DEFAULT_CONFIG: MonitorConfig = {
   intervalSec: 15,
   defaultThresholdMs: 50,
   alertOnPortChange: true,
+  serviceMonitoringEnabled: true,
+  verifyHttpEndpoints: false,
   previewSimulation: false,
 };
 
@@ -49,6 +54,8 @@ function loadConfig(): MonitorConfig {
       intervalSec: interval,
       defaultThresholdMs: threshold,
       alertOnPortChange: parsed.alertOnPortChange !== false,
+      serviceMonitoringEnabled: parsed.serviceMonitoringEnabled !== false,
+      verifyHttpEndpoints: Boolean(parsed.verifyHttpEndpoints),
       previewSimulation: Boolean(parsed.previewSimulation),
     };
   } catch {
@@ -66,6 +73,30 @@ function loadEvents(): MonitorEvent[] {
   } catch {
     return [];
   }
+}
+
+export function resolveEffectiveServiceMode(
+  svc: ServicePort,
+  verifyHttpEndpoints: boolean
+): ServiceCheckMode {
+  if (svc.checkMode) return svc.checkMode;
+  if (!verifyHttpEndpoints) return 'tcp';
+  const name = svc.service.toLowerCase();
+  if (svc.port === 443 || svc.port === 8443 || svc.port === 9443 || name.includes('https')) {
+    return 'https';
+  }
+  if (
+    svc.port === 80 ||
+    svc.port === 3000 ||
+    svc.port === 8000 ||
+    svc.port === 8080 ||
+    svc.port === 8081 ||
+    svc.port === 8888 ||
+    name.includes('http')
+  ) {
+    return 'http';
+  }
+  return 'tcp';
 }
 
 export function isPrivateOrLocalTarget(host: string): boolean {
@@ -86,9 +117,16 @@ export function isPrivateOrLocalTarget(host: string): boolean {
   return false;
 }
 
-function simulatePreviewProbe(node: NetworkNode, thresholdMs: number): MonitorHostResult {
-  const ports = node.services.map((s) => s.port).slice(0, 8);
-  const openPorts = node.services.filter((s) => s.state === 'open').map((s) => s.port);
+function simulatePreviewProbe(
+  node: NetworkNode,
+  thresholdMs: number,
+  cfg: MonitorConfig
+): MonitorHostResult {
+  const activeServices = cfg.serviceMonitoringEnabled
+    ? node.services.filter((s) => s.monitored !== false).slice(0, 8)
+    : node.services.slice(0, 8);
+  const ports =
+    activeServices.length > 0 ? activeServices.map((s) => s.port) : [22, 53, 80, 443, 8080];
   const roll = Math.random();
 
   let status: NodeStatus = node.status === 'unknown' ? 'up' : node.status;
@@ -117,6 +155,39 @@ function simulatePreviewProbe(node: NetworkNode, thresholdMs: number): MonitorHo
     latencyMs = Math.round((thresholdMs + 8 + Math.random() * 65) * 10) / 10;
   }
 
+  const portResults: MonitorPortResult[] = ports.map((port) => {
+    const svc = node.services.find((s) => s.port === port);
+    const mode = svc ? resolveEffectiveServiceMode(svc, cfg.verifyHttpEndpoints) : 'tcp';
+    const wasOpen = svc ? svc.state === 'open' : true;
+    const isOpen =
+      status === 'down'
+        ? false
+        : wasOpen
+          ? Math.random() > 0.015
+          : Math.random() < 0.1;
+    const svcLatency =
+      isOpen && latencyMs !== null
+        ? Math.max(0.2, Math.round((latencyMs + Math.random() * 1.8) * 10) / 10)
+        : null;
+    const httpStatus =
+      isOpen && (mode === 'http' || mode === 'https')
+        ? status === 'degraded' && Math.random() < 0.25
+          ? 503
+          : 200
+        : null;
+    return {
+      port,
+      open: isOpen,
+      latencyMs: svcLatency,
+      checkMode: mode,
+      httpStatus,
+      error: !isOpen ? 'Connection refused' : httpStatus && httpStatus >= 400 ? `HTTP ${httpStatus}` : undefined,
+    };
+  });
+
+  const openPorts = portResults.filter((p) => p.open).map((p) => p.port);
+  const closedPorts = portResults.filter((p) => !p.open).map((p) => p.port);
+
   return {
     id: node.id,
     host: node.ip || node.hostname,
@@ -124,8 +195,9 @@ function simulatePreviewProbe(node: NetworkNode, thresholdMs: number): MonitorHo
     reachable: status !== 'down',
     status,
     latencyMs,
-    openPorts: status === 'down' ? [] : openPorts,
-    closedPorts: status === 'down' ? ports : [],
+    openPorts,
+    closedPorts,
+    portResults,
     simulated: true,
   };
 }
@@ -239,21 +311,108 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
             ? [...(node.latencyHistory ?? []), res.latencyMs].slice(-24)
             : node.latencyHistory;
 
-        // Detect service port transitions on monitored ports
+        // Update per-service telemetry and detect service transitions
         const openSet = new Set(res.openPorts);
         const closedSet = new Set(res.closedPorts);
-        const updatedServices = node.services.map((svc) => {
-          if (openSet.has(svc.port)) return { ...svc, state: 'open' as const };
-          if (closedSet.has(svc.port) && res.reachable) return { ...svc, state: 'closed' as const };
-          return svc;
-        });
+        const portResultMap = new Map((res.portResults ?? []).map((p) => [p.port, p]));
 
-        const newlyClosedPorts = node.services
-          .filter((s) => s.state === 'open' && closedSet.has(s.port) && res.reachable)
-          .map((s) => s.port);
-        const newlyOpenedPorts = node.services
-          .filter((s) => s.state !== 'open' && openSet.has(s.port))
-          .map((s) => s.port);
+        const newlyClosedPorts: number[] = [];
+        const newlyOpenedPorts: number[] = [];
+
+        const updatedServices = node.services.map((svc) => {
+          if (cfg.serviceMonitoringEnabled && svc.monitored === false) {
+            return svc;
+          }
+
+          const pr = portResultMap.get(svc.port);
+          const probedThisSweep = Boolean(pr) || openSet.has(svc.port) || closedSet.has(svc.port);
+          if (!probedThisSweep) {
+            return svc;
+          }
+
+          const isOpen = pr ? pr.open : openSet.has(svc.port);
+          const nextSvcState: ServicePort['state'] = isOpen
+            ? 'open'
+            : res.reachable || pr
+              ? 'closed'
+              : svc.state;
+          const httpStatus = pr?.httpStatus ?? null;
+          const isHttpError = isOpen && typeof httpStatus === 'number' && httpStatus >= 400;
+          const isHealthy = isOpen && !isHttpError;
+          const wasHealthy =
+            svc.state === 'open' && (typeof svc.httpStatus !== 'number' || svc.httpStatus < 400);
+
+          if (cfg.serviceMonitoringEnabled && cfg.alertOnPortChange && (svc.uptimeChecks ?? 0) > 0) {
+            if (wasHealthy && !isHealthy) {
+              newEvents.push({
+                id: `evt-svc-${Date.now()}-${svc.port}-${Math.random().toString(36).slice(2, 6)}`,
+                mapId: mapSnapshot.id,
+                nodeId: node.id,
+                hostname: node.hostname,
+                ip: node.ip,
+                servicePort: svc.port,
+                serviceName: svc.service,
+                timestamp: checkedAt,
+                severity: isOpen ? 'warning' : 'critical',
+                previousStatus: prevStatus,
+                nextStatus,
+                latencyMs: pr?.latencyMs ?? res.latencyMs,
+                message: isHttpError
+                  ? `Service ${svc.service} (${svc.port}/${svc.protocol}) returned HTTP ${httpStatus}`
+                  : `Service ${svc.service} (${svc.port}/${svc.protocol}) stopped responding`,
+                simulated: res.simulated,
+              });
+            } else if (!wasHealthy && isHealthy) {
+              newEvents.push({
+                id: `evt-svc-${Date.now()}-${svc.port}-${Math.random().toString(36).slice(2, 6)}`,
+                mapId: mapSnapshot.id,
+                nodeId: node.id,
+                hostname: node.hostname,
+                ip: node.ip,
+                servicePort: svc.port,
+                serviceName: svc.service,
+                timestamp: checkedAt,
+                severity: 'resolved',
+                previousStatus: prevStatus,
+                nextStatus,
+                latencyMs: pr?.latencyMs ?? res.latencyMs,
+                message: `Service ${svc.service} (${svc.port}/${svc.protocol}) recovered${httpStatus ? ` · HTTP ${httpStatus}` : ''}${pr?.latencyMs != null ? ` (${pr.latencyMs} ms)` : ''}`,
+                simulated: res.simulated,
+              });
+            }
+          } else {
+            if (svc.state === 'open' && closedSet.has(svc.port) && res.reachable) {
+              newlyClosedPorts.push(svc.port);
+            }
+            if (svc.state !== 'open' && openSet.has(svc.port)) {
+              newlyOpenedPorts.push(svc.port);
+            }
+          }
+
+          if (!cfg.serviceMonitoringEnabled) {
+            return { ...svc, state: nextSvcState };
+          }
+
+          const svcLatency = pr ? pr.latencyMs : isOpen ? svc.latencyMs ?? res.latencyMs : null;
+          const nextSvcHistory =
+            svcLatency !== null && svcLatency !== undefined
+              ? [...(svc.latencyHistory ?? []), svcLatency].slice(-24)
+              : svc.latencyHistory;
+          const prevSvcChecks = svc.uptimeChecks ?? 0;
+          const prevSvcSuccesses = svc.uptimeSuccesses ?? 0;
+
+          return {
+            ...svc,
+            state: nextSvcState,
+            latencyMs: svcLatency,
+            httpStatus,
+            latencyHistory: nextSvcHistory,
+            uptimeChecks: prevSvcChecks + 1,
+            uptimeSuccesses: prevSvcSuccesses + (isHealthy ? 1 : 0),
+            lastChecked: checkedAt,
+            lastError: isHealthy ? undefined : pr?.error || (isOpen ? undefined : 'Port closed / timeout'),
+          };
+        });
 
         if (prevStatus !== nextStatus && prevStatus !== 'unknown') {
           const threshold = node.degradedThresholdMs ?? cfg.defaultThresholdMs;
@@ -377,15 +536,30 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
 
         for (const node of selectedNodes.slice(0, 64)) {
           const targetHost = (node.ip || node.hostname || '').trim();
+          const monitoredServices = cfg.serviceMonitoringEnabled
+            ? node.services.filter((s) => s.monitored !== false).slice(0, 8)
+            : node.services.slice(0, 8);
           const ports =
-            node.services.length > 0
-              ? node.services.map((s) => s.port).slice(0, 8)
+            monitoredServices.length > 0
+              ? monitoredServices.map((s) => s.port)
               : [22, 53, 80, 443, 8080];
+          const httpPorts: number[] = [];
+          const httpsPorts: number[] = [];
+          if (cfg.serviceMonitoringEnabled) {
+            for (const svc of monitoredServices) {
+              const mode = resolveEffectiveServiceMode(svc, cfg.verifyHttpEndpoints);
+              if (mode === 'https') httpsPorts.push(svc.port);
+              else if (mode === 'http') httpPorts.push(svc.port);
+            }
+          }
+
           const thresholdMs = node.degradedThresholdMs ?? cfg.defaultThresholdMs;
           const reqItem: MonitorTargetRequest = {
             id: node.id,
             host: targetHost,
             ports,
+            httpPorts: httpPorts.length > 0 ? httpPorts : undefined,
+            httpsPorts: httpsPorts.length > 0 ? httpsPorts : undefined,
             degradedThresholdMs: thresholdMs,
           };
 
@@ -395,7 +569,7 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
           } else if (cap === 'local-agent' && isLocal) {
             agentTargets.push(reqItem);
           } else if (cap === 'cloud-only' && isLocal && cfg.previewSimulation) {
-            previewResults.push(simulatePreviewProbe(node, thresholdMs));
+            previewResults.push(simulatePreviewProbe(node, thresholdMs, cfg));
           } else {
             serverTargets.push(reqItem);
           }

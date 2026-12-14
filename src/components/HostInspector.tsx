@@ -9,6 +9,7 @@ import type {
   NetworkNode,
   NodeStatus,
   OsFamily,
+  ServiceCheckMode,
   ServicePort,
 } from '../types/network';
 import {
@@ -710,38 +711,45 @@ export function HostInspector({
         </div>
 
         {node.services.length > 0 ? (
-          <div className="border border-slate-200 dark:border-neutral-800 rounded-lg overflow-hidden mb-3">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-zinc-400">
-                <tr>
-                  <th className="text-left font-medium px-2.5 py-1.5">Port</th>
-                  <th className="text-left font-medium px-2.5 py-1.5">Service</th>
-                  <th className="text-left font-medium px-2.5 py-1.5">State</th>
-                  <th className="w-7" />
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {node.services.map((svc, idx) => (
-                  <tr key={`${svc.port}-${svc.protocol}-${idx}`} className="h-9">
-                    <td className="px-2.5 font-mono tabular-nums text-slate-900 dark:text-zinc-100">
-                      {svc.port}/{svc.protocol}
-                    </td>
-                    <td className="px-2.5 text-slate-700 dark:text-slate-300 truncate max-w-[120px]">
-                      {svc.service}
-                      {svc.version ? ` · ${svc.version}` : ''}
-                    </td>
-                    <td
-                      className={`px-2.5 font-medium ${
-                        svc.state === 'open'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : svc.state === 'filtered'
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-slate-500'
-                      }`}
-                    >
-                      {svc.state}
-                    </td>
-                    <td className="px-1 text-right">
+          <div className="border border-slate-200 dark:border-neutral-800 rounded-lg divide-y divide-slate-200 dark:divide-neutral-800 mb-3">
+            {node.services.map((svc, idx) => {
+              const svcHealthy =
+                svc.state === 'open' && (typeof svc.httpStatus !== 'number' || svc.httpStatus < 400);
+              const svcChecks = svc.uptimeChecks ?? 0;
+              const svcSuccesses = svc.uptimeSuccesses ?? 0;
+              const svcPct =
+                svcChecks > 0 ? `${Math.round((svcSuccesses / svcChecks) * 1000) / 10}%` : null;
+              return (
+                <div key={`${svc.port}-${svc.protocol}-${idx}`} className="px-3 py-2 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-zinc-100 shrink-0">
+                        {svc.port}/{svc.protocol}
+                      </span>
+                      <span className="text-slate-600 dark:text-slate-300 truncate">
+                        {svc.service}
+                        {svc.version ? ` · ${svc.version}` : ''}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`font-medium ${
+                          svcHealthy
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : svc.state === 'open' || svc.state === 'filtered'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {svc.state === 'open' && typeof svc.httpStatus === 'number'
+                          ? `HTTP ${svc.httpStatus}`
+                          : svc.state}
+                      </span>
+                      {svc.latencyMs !== null && svc.latencyMs !== undefined && (
+                        <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
+                          {svc.latencyMs} ms
+                        </span>
+                      )}
                       <button
                         type="button"
                         aria-label={`Remove port ${svc.port}`}
@@ -751,15 +759,67 @@ export function HostInspector({
                             services: node.services.filter((_, i) => i !== idx),
                           })
                         }
-                        className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                        className="p-0.5 text-slate-400 hover:text-red-600 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={node.monitorEnabled !== false && svc.monitored !== false}
+                        disabled={node.monitorEnabled === false}
+                        onChange={(e) =>
+                          onUpdateNode({
+                            ...node,
+                            services: node.services.map((item, i) =>
+                              i === idx ? { ...item, monitored: e.target.checked } : item
+                            ),
+                          })
+                        }
+                        className="accent-cyan-500 cursor-pointer disabled:opacity-40"
+                      />
+                      <span>Watch</span>
+                    </label>
+
+                    <div className="flex items-center gap-2">
+                      {svcPct && (
+                        <span className="font-mono tabular-nums">
+                          {svcPct} ({svcChecks})
+                        </span>
+                      )}
+                      <select
+                        aria-label={`Check mode for port ${svc.port}`}
+                        value={svc.checkMode ?? 'auto'}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          onUpdateNode({
+                            ...node,
+                            services: node.services.map((item, i) =>
+                              i === idx
+                                ? {
+                                    ...item,
+                                    checkMode: val === 'auto' ? undefined : (val as ServiceCheckMode),
+                                  }
+                                : item
+                            ),
+                          });
+                        }}
+                        className="h-6 px-1.5 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-[10px] text-slate-700 dark:text-zinc-300"
+                      >
+                        <option value="auto">Auto</option>
+                        <option value="tcp">TCP</option>
+                        <option value="http">HTTP</option>
+                        <option value="https">HTTPS</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
           <p className="text-xs text-slate-500 dark:text-zinc-400 mb-3">

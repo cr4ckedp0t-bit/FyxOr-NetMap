@@ -15,10 +15,15 @@ import type {
   MonitorSeverity,
   NetworkNode,
   NodeStatus,
+  ServiceCheckMode,
+  ServicePort,
   TopologyMap,
 } from '../types/network';
 import type { ProbeCapabilityMode } from '../hooks/useNetworkMonitor';
-import { isPrivateOrLocalTarget } from '../hooks/useNetworkMonitor';
+import {
+  isPrivateOrLocalTarget,
+  resolveEffectiveServiceMode,
+} from '../hooks/useNetworkMonitor';
 import { DeviceIcon, ROLE_CHIP_STYLES, STATUS_META } from './DeviceIcon';
 
 interface MonitorViewProps {
@@ -44,7 +49,12 @@ function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return d.toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 }
 
 function LatencySparkline({
@@ -133,6 +143,12 @@ const SEVERITY_LABELS: Record<MonitorSeverity, string> = {
   info: 'Port',
 };
 
+function isServiceHealthy(svc: ServicePort): boolean {
+  if (svc.state !== 'open') return false;
+  if (typeof svc.httpStatus === 'number' && svc.httpStatus >= 400) return false;
+  return true;
+}
+
 export function MonitorView({
   map,
   config,
@@ -151,10 +167,22 @@ export function MonitorView({
   onInspectNode,
   onJumpToDiscover,
 }: MonitorViewProps) {
+  const [activeTab, setActiveTab] = useState<'hosts' | 'services'>('hosts');
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'issues' | NodeStatus>('all');
+  const [hostFilter, setHostFilter] = useState<'all' | 'issues' | NodeStatus>('all');
+  const [serviceFilter, setServiceFilter] = useState<'all' | 'issues' | 'open' | 'closed'>('all');
   const [eventScope, setEventScope] = useState<'map' | 'all'>('map');
   const [severityFilter, setSeverityFilter] = useState<'all' | MonitorSeverity>('all');
+
+  const serviceRows = useMemo(() => {
+    const out: Array<{ node: NetworkNode; svc: ServicePort; index: number }> = [];
+    for (const node of map.nodes) {
+      node.services.forEach((svc, index) => {
+        out.push({ node, svc, index });
+      });
+    }
+    return out;
+  }, [map.nodes]);
 
   const stats = useMemo(() => {
     const monitored = map.nodes.filter((n) => n.monitorEnabled !== false);
@@ -162,6 +190,12 @@ export function MonitorView({
     const degraded = monitored.filter((n) => n.status === 'degraded').length;
     const down = monitored.filter((n) => n.status === 'down').length;
     const issues = degraded + down;
+
+    const monitoredServices = serviceRows.filter(
+      ({ node, svc }) => node.monitorEnabled !== false && svc.monitored !== false
+    );
+    const servicesHealthy = monitoredServices.filter(({ svc }) => isServiceHealthy(svc)).length;
+    const serviceIssues = monitoredServices.length - servicesHealthy;
 
     const rttValues = monitored
       .map((n) => n.latencyMs)
@@ -180,6 +214,15 @@ export function MonitorView({
     const availability =
       totalChecks > 0 ? Math.round((totalSuccesses / totalChecks) * 1000) / 10 : null;
 
+    let svcTotalChecks = 0;
+    let svcTotalSuccesses = 0;
+    for (const { svc } of monitoredServices) {
+      svcTotalChecks += svc.uptimeChecks ?? 0;
+      svcTotalSuccesses += svc.uptimeSuccesses ?? 0;
+    }
+    const serviceAvailability =
+      svcTotalChecks > 0 ? Math.round((svcTotalSuccesses / svcTotalChecks) * 1000) / 10 : null;
+
     const privateCount = monitored.filter(
       (n) => !n.isPublicHost && isPrivateOrLocalTarget(n.ip || n.hostname)
     ).length;
@@ -191,24 +234,26 @@ export function MonitorView({
       degraded,
       down,
       issues,
+      totalServices: serviceRows.length,
+      monitoredServicesCount: monitoredServices.length,
+      servicesHealthy,
+      serviceIssues,
       avgRtt,
       availability,
       totalChecks,
+      serviceAvailability,
+      svcTotalChecks,
       privateCount,
     };
-  }, [map.nodes]);
+  }, [map.nodes, serviceRows]);
 
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
     return map.nodes.filter((n) => {
-      if (statusFilter === 'issues' && n.status !== 'degraded' && n.status !== 'down') {
+      if (hostFilter === 'issues' && n.status !== 'degraded' && n.status !== 'down') {
         return false;
       }
-      if (
-        statusFilter !== 'all' &&
-        statusFilter !== 'issues' &&
-        n.status !== statusFilter
-      ) {
+      if (hostFilter !== 'all' && hostFilter !== 'issues' && n.status !== hostFilter) {
         return false;
       }
       if (!q) return true;
@@ -218,7 +263,24 @@ export function MonitorView({
         n.subnet.toLowerCase().includes(q)
       );
     });
-  }, [map.nodes, query, statusFilter]);
+  }, [map.nodes, query, hostFilter]);
+
+  const filteredServices = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return serviceRows.filter(({ node, svc }) => {
+      const healthy = isServiceHealthy(svc);
+      if (serviceFilter === 'issues' && healthy) return false;
+      if (serviceFilter === 'open' && svc.state !== 'open') return false;
+      if (serviceFilter === 'closed' && svc.state !== 'closed') return false;
+      if (!q) return true;
+      return (
+        svc.service.toLowerCase().includes(q) ||
+        String(svc.port).includes(q) ||
+        node.hostname.toLowerCase().includes(q) ||
+        node.ip.toLowerCase().includes(q)
+      );
+    });
+  }, [serviceRows, query, serviceFilter]);
 
   const filteredEvents = useMemo(() => {
     return events.filter((e) => {
@@ -228,9 +290,22 @@ export function MonitorView({
     });
   }, [events, eventScope, map.id, severityFilter]);
 
+  const handleUpdateService = (
+    node: NetworkNode,
+    serviceIndex: number,
+    patch: Partial<ServicePort>
+  ) => {
+    onUpdateNode({
+      ...node,
+      services: node.services.map((s, idx) =>
+        idx === serviceIndex ? { ...s, ...patch } : s
+      ),
+    });
+  };
+
   const capabilitySummary =
     probeCapability === 'local-server'
-      ? 'Live LAN & Public TCP probing active via local server'
+      ? 'Live LAN & Public probing active via local server'
       : probeCapability === 'local-agent'
         ? 'Live LAN probing via Local Scanner Agent · Public hosts via server'
         : probeCapability === 'checking'
@@ -246,10 +321,11 @@ export function MonitorView({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
-              Network Monitor
+              Network &amp; Service Monitor
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-              {map.name} · {stats.monitoredCount} of {stats.totalNodes} hosts polled ·{' '}
+              {map.name} · {stats.monitoredCount} hosts · {stats.monitoredServicesCount} services
+              {' · '}
               {capabilitySummary}
             </p>
           </div>
@@ -332,13 +408,44 @@ export function MonitorView({
             <label className="flex items-center gap-2 text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
               <input
                 type="checkbox"
+                checked={config.serviceMonitoringEnabled}
+                onChange={(e) =>
+                  onUpdateConfig((prev) => ({
+                    ...prev,
+                    serviceMonitoringEnabled: e.target.checked,
+                  }))
+                }
+                className="accent-cyan-500 rounded cursor-pointer"
+              />
+              <span>Per-service monitoring</span>
+            </label>
+
+            <label className="flex items-center gap-2 text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={config.verifyHttpEndpoints}
+                disabled={!config.serviceMonitoringEnabled}
+                onChange={(e) =>
+                  onUpdateConfig((prev) => ({
+                    ...prev,
+                    verifyHttpEndpoints: e.target.checked,
+                  }))
+                }
+                className="accent-cyan-500 rounded cursor-pointer disabled:opacity-40"
+              />
+              <span>Verify HTTP/HTTPS status</span>
+            </label>
+
+            <label className="flex items-center gap-2 text-slate-700 dark:text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
                 checked={config.alertOnPortChange}
                 onChange={(e) =>
                   onUpdateConfig((prev) => ({ ...prev, alertOnPortChange: e.target.checked }))
                 }
                 className="accent-cyan-500 rounded cursor-pointer"
               />
-              <span>Alert on port state changes</span>
+              <span>Service &amp; port alerts</span>
             </label>
 
             {probeCapability === 'cloud-only' && (
@@ -370,7 +477,8 @@ export function MonitorView({
         </div>
 
         {/* Cloud / Sweep Advisory Banner */}
-        {(sweepNotice || (probeCapability === 'cloud-only' && stats.privateCount > 0 && !config.previewSimulation)) && (
+        {(sweepNotice ||
+          (probeCapability === 'cloud-only' && stats.privateCount > 0 && !config.previewSimulation)) && (
           <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
             <p className="text-slate-700 dark:text-zinc-300">
               {sweepNotice ??
@@ -402,32 +510,36 @@ export function MonitorView({
         {/* 4-Card Summary Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-4">
-            <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">Hosts Up</div>
+            <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
+              {activeTab === 'services' ? 'Services Healthy' : 'Hosts Up'}
+            </div>
             <div className="mt-1.5 font-mono tabular-nums text-2xl font-semibold text-emerald-700 dark:text-emerald-400">
-              {stats.up}
+              {activeTab === 'services' ? stats.servicesHealthy : stats.up}
               <span className="text-sm font-normal text-slate-400 dark:text-zinc-500">
                 {' '}
-                / {stats.monitoredCount}
+                / {activeTab === 'services' ? stats.monitoredServicesCount : stats.monitoredCount}
               </span>
             </div>
           </div>
 
           <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-4">
             <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-              Degraded / Down
+              {activeTab === 'services' ? 'Service Issues' : 'Degraded / Down'}
             </div>
             <div
               className={`mt-1.5 font-mono tabular-nums text-2xl font-semibold ${
-                stats.down > 0
+                (activeTab === 'services' ? stats.serviceIssues : stats.down) > 0
                   ? 'text-red-700 dark:text-red-400'
                   : stats.degraded > 0
                     ? 'text-amber-700 dark:text-amber-400'
                     : 'text-slate-900 dark:text-white'
               }`}
             >
-              {stats.issues}
+              {activeTab === 'services' ? stats.serviceIssues : stats.issues}
               <span className="text-xs font-normal text-slate-500 dark:text-zinc-400 ml-2">
-                {stats.degraded} degraded · {stats.down} down
+                {activeTab === 'services'
+                  ? `${stats.down} hosts down · ${stats.degraded} degraded`
+                  : `${stats.serviceIssues} service issue${stats.serviceIssues === 1 ? '' : 's'}`}
               </span>
             </div>
           </div>
@@ -441,13 +553,19 @@ export function MonitorView({
 
           <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-4">
             <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-              Observed Availability
+              {activeTab === 'services' ? 'Service Availability' : 'Observed Availability'}
             </div>
             <div className="mt-1.5 font-mono tabular-nums text-2xl font-semibold text-slate-900 dark:text-white">
-              {stats.availability !== null ? `${stats.availability}%` : '—'}
-              {stats.totalChecks > 0 && (
+              {activeTab === 'services'
+                ? stats.serviceAvailability !== null
+                  ? `${stats.serviceAvailability}%`
+                  : '—'
+                : stats.availability !== null
+                  ? `${stats.availability}%`
+                  : '—'}
+              {(activeTab === 'services' ? stats.svcTotalChecks : stats.totalChecks) > 0 && (
                 <span className="text-xs font-normal text-slate-500 dark:text-zinc-400 ml-2">
-                  {stats.totalChecks} checks
+                  {activeTab === 'services' ? stats.svcTotalChecks : stats.totalChecks} checks
                 </span>
               )}
             </div>
@@ -456,14 +574,41 @@ export function MonitorView({
 
         {/* Main 2-Column Workspace */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* Left: Host Telemetry Table */}
+          {/* Left: Hosts / Services Telemetry Table */}
           <div className="xl:col-span-8 bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Activity className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
-                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                  Live Host Telemetry
-                </h2>
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                  <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                    Live Telemetry
+                  </h2>
+                </div>
+
+                <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('hosts')}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                      activeTab === 'hosts'
+                        ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                        : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    Hosts ({stats.totalNodes})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('services')}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                      activeTab === 'services'
+                        ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                        : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    Services ({stats.totalServices})
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -473,93 +618,257 @@ export function MonitorView({
                     type="text"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Filter host or IP..."
+                    placeholder={
+                      activeTab === 'services'
+                        ? 'Filter service, port, host...'
+                        : 'Filter host or IP...'
+                    }
                     className="h-8 w-44 pl-8 pr-2.5 text-xs rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100"
                   />
                 </div>
 
-                <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
-                  {(['all', 'issues', 'up', 'degraded', 'down'] as const).map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setStatusFilter(st)}
-                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
-                        statusFilter === st
-                          ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
-                          : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                      }`}
-                    >
-                      {st}
-                    </button>
-                  ))}
-                </div>
+                {activeTab === 'hosts' ? (
+                  <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                    {(['all', 'issues', 'up', 'degraded', 'down'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setHostFilter(st)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
+                          hostFilter === st
+                            ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                            : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                    {(['all', 'issues', 'open', 'closed'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setServiceFilter(st)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
+                          serviceFilter === st
+                            ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                            : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
-            {filteredNodes.length === 0 ? (
+            {activeTab === 'hosts' ? (
+              filteredNodes.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500 dark:text-zinc-400">
+                  No hosts match the current filter.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 dark:bg-neutral-900 border-b border-slate-200 dark:border-neutral-800 text-slate-500 dark:text-zinc-400">
+                      <tr>
+                        <th className="text-left font-medium px-4 py-2.5">Host</th>
+                        <th className="text-left font-medium px-3 py-2.5">Status</th>
+                        <th className="text-right font-medium px-3 py-2.5">RTT</th>
+                        <th className="text-left font-medium px-3 py-2.5">Trend</th>
+                        <th className="text-right font-medium px-3 py-2.5">Uptime</th>
+                        <th className="text-center font-medium px-3 py-2.5">Poll</th>
+                        <th className="text-right font-medium px-4 py-2.5">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-neutral-800">
+                      {filteredNodes.map((node) => {
+                        const statusMeta = STATUS_META[node.status];
+                        const chipStyle = ROLE_CHIP_STYLES[node.role];
+                        const isChecking = checkingNodeIds.includes(node.id);
+                        const isPolled = node.monitorEnabled !== false;
+                        const checks = node.uptimeChecks ?? 0;
+                        const successes = node.uptimeSuccesses ?? 0;
+                        const pct =
+                          checks > 0 ? `${Math.round((successes / checks) * 1000) / 10}%` : '—';
+
+                        return (
+                          <tr
+                            key={node.id}
+                            className="h-12 hover:bg-slate-50 dark:hover:bg-neutral-900/60 transition-colors"
+                          >
+                            <td className="px-4">
+                              <div className="flex items-center gap-2.5">
+                                <span
+                                  className={`w-6 h-6 rounded border flex items-center justify-center shrink-0 ${chipStyle.socketClass}`}
+                                >
+                                  <DeviceIcon role={node.role} className="w-3.5 h-3.5" />
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="font-medium text-slate-900 dark:text-white truncate max-w-[160px]">
+                                    {node.hostname}
+                                  </div>
+                                  <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
+                                    {node.ip}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                            <td className={`px-3 font-medium ${statusMeta.textClass}`}>
+                              {statusMeta.label}
+                            </td>
+                            <td className="px-3 text-right font-mono tabular-nums text-slate-800 dark:text-zinc-200">
+                              {node.latencyMs !== null && node.latencyMs !== undefined
+                                ? `${node.latencyMs} ms`
+                                : '—'}
+                            </td>
+                            <td className="px-3">
+                              <LatencySparkline
+                                values={node.latencyHistory}
+                                status={node.status}
+                              />
+                            </td>
+                            <td className="px-3 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-300">
+                              {pct}
+                              {checks > 0 && (
+                                <span className="text-[10px] text-slate-400 dark:text-zinc-500 ml-1">
+                                  ({checks})
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 text-center">
+                              <input
+                                type="checkbox"
+                                aria-label={`Include ${node.hostname} in polling`}
+                                checked={isPolled}
+                                onChange={(e) =>
+                                  onUpdateNode({
+                                    ...node,
+                                    monitorEnabled: e.target.checked,
+                                  })
+                                }
+                                className="accent-cyan-500 cursor-pointer"
+                              />
+                            </td>
+                            <td className="px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => onCheckSingleNode(node.id)}
+                                  disabled={checking}
+                                  className="h-7 px-2.5 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-50 text-[11px] font-medium text-slate-700 dark:text-zinc-200 cursor-pointer"
+                                >
+                                  {isChecking ? '...' : 'Check'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectNode(node.id)}
+                                  aria-label={`Inspect ${node.hostname}`}
+                                  className="h-7 w-7 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-500 dark:text-zinc-300 inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <ArrowUpRight className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : filteredServices.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500 dark:text-zinc-400">
-                No hosts match the current filter.
+                {stats.totalServices === 0
+                  ? 'No services recorded on any hosts in this map yet. Add ports in the host inspector or run a port scan.'
+                  : 'No services match the current filter.'}
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 dark:bg-neutral-900 border-b border-slate-200 dark:border-neutral-800 text-slate-500 dark:text-zinc-400">
                     <tr>
-                      <th className="text-left font-medium px-4 py-2.5">Host</th>
-                      <th className="text-left font-medium px-3 py-2.5">Status</th>
+                      <th className="text-left font-medium px-4 py-2.5">Service</th>
+                      <th className="text-left font-medium px-3 py-2.5">Host</th>
+                      <th className="text-left font-medium px-3 py-2.5">State</th>
                       <th className="text-right font-medium px-3 py-2.5">RTT</th>
                       <th className="text-left font-medium px-3 py-2.5">Trend</th>
                       <th className="text-right font-medium px-3 py-2.5">Uptime</th>
-                      <th className="text-center font-medium px-3 py-2.5">Poll</th>
+                      <th className="text-left font-medium px-3 py-2.5">Mode</th>
+                      <th className="text-center font-medium px-2 py-2.5">Poll</th>
                       <th className="text-right font-medium px-4 py-2.5">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-neutral-800">
-                    {filteredNodes.map((node) => {
-                      const statusMeta = STATUS_META[node.status];
-                      const chipStyle = ROLE_CHIP_STYLES[node.role];
+                    {filteredServices.map(({ node, svc, index }) => {
+                      const healthy = isServiceHealthy(svc);
                       const isChecking = checkingNodeIds.includes(node.id);
-                      const isPolled = node.monitorEnabled !== false;
-                      const checks = node.uptimeChecks ?? 0;
-                      const successes = node.uptimeSuccesses ?? 0;
+                      const isSvcPolled =
+                        node.monitorEnabled !== false && svc.monitored !== false;
+                      const checks = svc.uptimeChecks ?? 0;
+                      const successes = svc.uptimeSuccesses ?? 0;
                       const pct =
                         checks > 0 ? `${Math.round((successes / checks) * 1000) / 10}%` : '—';
+                      const effectiveMode = resolveEffectiveServiceMode(
+                        svc,
+                        config.verifyHttpEndpoints
+                      );
+                      const sparkStatus: NodeStatus = !healthy
+                        ? svc.state === 'closed'
+                          ? 'down'
+                          : 'degraded'
+                        : 'up';
 
                       return (
                         <tr
-                          key={node.id}
+                          key={`${node.id}-${svc.port}-${svc.protocol}-${index}`}
                           className="h-12 hover:bg-slate-50 dark:hover:bg-neutral-900/60 transition-colors"
                         >
                           <td className="px-4">
-                            <div className="flex items-center gap-2.5">
-                              <span
-                                className={`w-6 h-6 rounded border flex items-center justify-center shrink-0 ${chipStyle.socketClass}`}
-                              >
-                                <DeviceIcon role={node.role} className="w-3.5 h-3.5" />
-                              </span>
-                              <div className="min-w-0">
-                                <div className="font-medium text-slate-900 dark:text-white truncate max-w-[160px]">
-                                  {node.hostname}
-                                </div>
-                                <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
-                                  {node.ip}
-                                </div>
-                              </div>
+                            <div className="font-medium text-slate-900 dark:text-white truncate max-w-[130px]">
+                              {svc.service}
+                            </div>
+                            <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
+                              {svc.port}/{svc.protocol}
                             </div>
                           </td>
-                          <td className={`px-3 font-medium ${statusMeta.textClass}`}>
-                            {statusMeta.label}
+                          <td className="px-3">
+                            <div className="text-slate-800 dark:text-zinc-200 truncate max-w-[130px]">
+                              {node.hostname}
+                            </div>
+                            <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
+                              {node.ip}
+                            </div>
+                          </td>
+                          <td
+                            className={`px-3 font-medium whitespace-nowrap ${
+                              healthy
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : svc.state === 'open'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-red-700 dark:text-red-400'
+                            }`}
+                          >
+                            {svc.state === 'open'
+                              ? typeof svc.httpStatus === 'number'
+                                ? `HTTP ${svc.httpStatus}`
+                                : 'Open'
+                              : svc.state === 'filtered'
+                                ? 'Filtered'
+                                : 'Closed'}
                           </td>
                           <td className="px-3 text-right font-mono tabular-nums text-slate-800 dark:text-zinc-200">
-                            {node.latencyMs !== null && node.latencyMs !== undefined
-                              ? `${node.latencyMs} ms`
+                            {svc.latencyMs !== null && svc.latencyMs !== undefined
+                              ? `${svc.latencyMs} ms`
                               : '—'}
                           </td>
                           <td className="px-3">
                             <LatencySparkline
-                              values={node.latencyHistory}
-                              status={node.status}
+                              values={svc.latencyHistory}
+                              status={sparkStatus}
                             />
                           </td>
                           <td className="px-3 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-300">
@@ -570,18 +879,37 @@ export function MonitorView({
                               </span>
                             )}
                           </td>
-                          <td className="px-3 text-center">
+                          <td className="px-3">
+                            <select
+                              aria-label={`Check mode for ${node.hostname} port ${svc.port}`}
+                              value={svc.checkMode ?? 'auto'}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                handleUpdateService(node, index, {
+                                  checkMode:
+                                    val === 'auto' ? undefined : (val as ServiceCheckMode),
+                                });
+                              }}
+                              className="h-7 px-1.5 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-[11px] text-slate-800 dark:text-zinc-200"
+                            >
+                              <option value="auto">Auto ({effectiveMode.toUpperCase()})</option>
+                              <option value="tcp">TCP</option>
+                              <option value="http">HTTP</option>
+                              <option value="https">HTTPS</option>
+                            </select>
+                          </td>
+                          <td className="px-2 text-center">
                             <input
                               type="checkbox"
-                              aria-label={`Include ${node.hostname} in polling`}
-                              checked={isPolled}
+                              aria-label={`Monitor ${svc.service} on ${node.hostname}`}
+                              checked={isSvcPolled}
+                              disabled={node.monitorEnabled === false}
                               onChange={(e) =>
-                                onUpdateNode({
-                                  ...node,
-                                  monitorEnabled: e.target.checked,
+                                handleUpdateService(node, index, {
+                                  monitored: e.target.checked,
                                 })
                               }
-                              className="accent-cyan-500 cursor-pointer"
+                              className="accent-cyan-500 cursor-pointer disabled:opacity-40"
                             />
                           </td>
                           <td className="px-4 text-right whitespace-nowrap">
@@ -619,7 +947,7 @@ export function MonitorView({
               <div className="flex items-center gap-2">
                 <Bell className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
                 <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                  Alert & Transition Log
+                  Alert &amp; Transition Log
                 </h2>
               </div>
 
@@ -674,7 +1002,7 @@ export function MonitorView({
                   No state transitions logged yet
                 </p>
                 <p>
-                  Start continuous monitoring or run a manual check to record latency alerts, outages, and port changes.
+                  Start continuous monitoring or run a manual check to record latency alerts, service outages, and HTTP status changes.
                 </p>
               </div>
             ) : (
@@ -705,7 +1033,12 @@ export function MonitorView({
                         {evt.message}
                       </p>
                       <div className="mt-1 font-mono tabular-nums text-[11px] text-slate-400 dark:text-zinc-500">
-                        {evt.ip} · {evt.previousStatus} → {evt.nextStatus}
+                        {evt.ip}
+                        {evt.servicePort
+                          ? ` · ${evt.serviceName ?? 'port'}:${evt.servicePort}`
+                          : ''}
+                        {' · '}
+                        {evt.previousStatus} → {evt.nextStatus}
                         {evt.simulated ? ' · preview demo' : ''}
                       </div>
                     </button>

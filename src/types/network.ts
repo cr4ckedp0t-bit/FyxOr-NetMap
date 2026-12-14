@@ -31,6 +31,8 @@ export type LinkType = 'ethernet' | 'fiber' | 'wireless' | 'tunnel' | 'trunk';
 
 export type LayoutMode = 'force' | 'hierarchical' | 'radial' | 'subnet_grid';
 
+export type ServiceCheckMode = 'tcp' | 'http' | 'https';
+
 export interface ServicePort {
   port: number;
   protocol: 'tcp' | 'udp';
@@ -38,6 +40,14 @@ export interface ServicePort {
   version?: string;
   state: 'open' | 'filtered' | 'closed';
   latencyMs?: number | null;
+  monitored?: boolean;
+  checkMode?: ServiceCheckMode;
+  httpStatus?: number | null;
+  latencyHistory?: number[];
+  uptimeChecks?: number;
+  uptimeSuccesses?: number;
+  lastChecked?: string;
+  lastError?: string;
 }
 
 export interface NetworkNode {
@@ -176,6 +186,8 @@ export interface MonitorConfig {
   intervalSec: 5 | 15 | 30 | 60;
   defaultThresholdMs: number;
   alertOnPortChange: boolean;
+  serviceMonitoringEnabled: boolean;
+  verifyHttpEndpoints: boolean;
   previewSimulation: boolean;
 }
 
@@ -185,6 +197,8 @@ export interface MonitorEvent {
   nodeId: string;
   hostname: string;
   ip: string;
+  servicePort?: number;
+  serviceName?: string;
   timestamp: string;
   severity: MonitorSeverity;
   previousStatus: NodeStatus;
@@ -198,7 +212,18 @@ export interface MonitorTargetRequest {
   id: string;
   host: string;
   ports?: number[];
+  httpPorts?: number[];
+  httpsPorts?: number[];
   degradedThresholdMs?: number;
+}
+
+export interface MonitorPortResult {
+  port: number;
+  open: boolean;
+  latencyMs: number | null;
+  checkMode?: ServiceCheckMode;
+  httpStatus?: number | null;
+  error?: string;
 }
 
 export interface MonitorHostResult {
@@ -210,6 +235,7 @@ export interface MonitorHostResult {
   latencyMs: number | null;
   openPorts: number[];
   closedPorts: number[];
+  portResults?: MonitorPortResult[];
   skippedReason?: 'cloud_private_ip' | 'invalid_target' | 'dns_failed';
   error?: string;
   simulated?: boolean;

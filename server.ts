@@ -5,6 +5,7 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -1427,6 +1428,91 @@ function probeMonitorPort(
   });
 }
 
+function probeMonitorHttp(
+  ip: string,
+  hostname: string,
+  port: number,
+  useHttps: boolean,
+  timeoutMs: number
+): Promise<{
+  port: number;
+  open: boolean;
+  alive: boolean;
+  latencyMs: number | null;
+  checkMode: 'http' | 'https';
+  httpStatus: number | null;
+  error?: string;
+}> {
+  const checkMode: 'http' | 'https' = useHttps ? 'https' : 'http';
+  return new Promise((resolve) => {
+    const started = process.hrtime.bigint();
+    let settled = false;
+
+    const finish = (
+      open: boolean,
+      alive: boolean,
+      httpStatus: number | null,
+      error?: string
+    ) => {
+      if (settled) return;
+      settled = true;
+      const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+      const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
+      resolve({
+        port,
+        open,
+        alive,
+        latencyMs: alive ? rounded : null,
+        checkMode,
+        httpStatus,
+        error,
+      });
+    };
+
+    const reqOpts: http.RequestOptions & https.RequestOptions = {
+      host: ip,
+      port,
+      path: '/',
+      method: 'HEAD',
+      timeout: Math.max(timeoutMs, 1500),
+      servername: useHttps && !net.isIP(hostname) ? hostname : undefined,
+      rejectUnauthorized: false,
+      headers: {
+        Host: hostname,
+        Connection: 'close',
+      },
+    };
+
+    const transport = useHttps ? https : http;
+    const req = transport.request(reqOpts, (resp) => {
+      const code = typeof resp.statusCode === 'number' ? resp.statusCode : null;
+      resp.resume();
+      finish(
+        true,
+        true,
+        code,
+        code !== null && code >= 400 ? `HTTP ${code}` : undefined
+      );
+    });
+
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false, false, null, 'HTTP request timed out');
+    });
+
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      req.destroy();
+      if (err.code === 'ECONNREFUSED') {
+        finish(false, true, null, 'Connection refused');
+      } else {
+        finish(false, false, null, err.code || 'HTTP check failed');
+      }
+    });
+
+    req.end();
+  });
+}
+
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -1962,6 +2048,14 @@ async function createServer() {
         latencyMs: number | null;
         openPorts: number[];
         closedPorts: number[];
+        portResults?: Array<{
+          port: number;
+          open: boolean;
+          latencyMs: number | null;
+          checkMode?: 'tcp' | 'http' | 'https';
+          httpStatus?: number | null;
+          error?: string;
+        }>;
         skippedReason?: 'cloud_private_ip' | 'invalid_target' | 'dns_failed';
         error?: string;
       }>(targets.length);
@@ -1983,6 +2077,20 @@ async function createServer() {
               ? thresholdRaw
               : 50;
           const ports = parsePortSpec(item?.ports, [22, 53, 80, 443, 8080], 8);
+          const allowedPortSet = new Set(ports);
+          const httpsSet = new Set(
+            Array.isArray(item?.httpsPorts)
+              ? item.httpsPorts.filter((p): p is number => Number.isInteger(p) && allowedPortSet.has(p))
+              : []
+          );
+          const httpSet = new Set(
+            Array.isArray(item?.httpPorts)
+              ? item.httpPorts.filter(
+                  (p): p is number =>
+                    Number.isInteger(p) && allowedPortSet.has(p) && !httpsSet.has(p)
+                )
+              : []
+          );
 
           if (!host) {
             results[idx] = {
@@ -2003,8 +2111,23 @@ async function createServer() {
           try {
             const resolved = await resolveTarget(host, allowLocal);
             const checks = await Promise.all(
-              ports.map((port) => probeMonitorPort(resolved.ip, port, timeoutMs))
+              ports.map(async (port) => {
+                if (httpsSet.has(port)) {
+                  return probeMonitorHttp(resolved.ip, resolved.hostname, port, true, timeoutMs);
+                }
+                if (httpSet.has(port)) {
+                  return probeMonitorHttp(resolved.ip, resolved.hostname, port, false, timeoutMs);
+                }
+                const tcp = await probeMonitorPort(resolved.ip, port, timeoutMs);
+                return {
+                  ...tcp,
+                  checkMode: 'tcp' as const,
+                  httpStatus: null as number | null,
+                  error: undefined as string | undefined,
+                };
+              })
             );
+
             const openPorts = checks.filter((c) => c.open).map((c) => c.port).sort((a, b) => a - b);
             const closedPorts = checks.filter((c) => !c.open).map((c) => c.port).sort((a, b) => a - b);
             const aliveChecks = checks.filter((c) => c.alive && c.latencyMs !== null);
@@ -2015,9 +2138,12 @@ async function createServer() {
                 ) / 10
               : null;
 
+            const hasHttpFailure = checks.some(
+              (c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400
+            );
             const status: 'up' | 'degraded' | 'down' = !reachable
               ? 'down'
-              : latencyMs !== null && latencyMs > thresholdMs
+              : hasHttpFailure || (latencyMs !== null && latencyMs > thresholdMs)
                 ? 'degraded'
                 : 'up';
 
@@ -2030,6 +2156,14 @@ async function createServer() {
               latencyMs,
               openPorts,
               closedPorts,
+              portResults: checks.map((c) => ({
+                port: c.port,
+                open: c.open,
+                latencyMs: c.open ? c.latencyMs : null,
+                checkMode: c.checkMode,
+                httpStatus: c.httpStatus,
+                error: c.error,
+              })),
             };
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'Target check failed.';
