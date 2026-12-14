@@ -233,6 +233,21 @@ export default function App() {
     setTracedLinkIds([]);
   };
 
+  const handleDeleteMap = (mapId: string) => {
+    if (maps.length <= 1) return;
+    const nextMaps = maps.filter((m) => m.id !== mapId);
+    if (nextMaps.length === maps.length) return;
+    setMaps(nextMaps);
+    if (activeMap.id === mapId) {
+      setActiveMapId(nextMaps[0].id);
+      setSelectedNodeId(null);
+      setSelectedLinkId(null);
+      setWalkthroughInspectorOpen(false);
+      setTracedNodeIds([]);
+      setTracedLinkIds([]);
+    }
+  };
+
   const handleAddHost = (node: NetworkNode, connectToNodeId?: string) => {
     updateActiveMap((m) => ({
       ...m,
@@ -385,6 +400,7 @@ export default function App() {
                 setTracedLinkIds([]);
               }}
               onCreateNewMap={handleCreateNewMap}
+              onDeleteMap={handleDeleteMap}
               onSelectNode={setSelectedNodeId}
               onSelectLink={setSelectedLinkId}
               onMoveNode={handleMoveNode}
@@ -449,6 +465,7 @@ export default function App() {
                   setTracedNodeIds([]);
                   setTracedLinkIds([]);
                 }}
+                onDeleteMap={handleDeleteMap}
                 onSelectNode={(id) => {
                   setSelectedLinkId(null);
                   setSelectedNodeId(id);

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { NetworkNode, TopologyMap } from '../types/network';
 import { DeviceIcon, ROLE_LABELS, STATUS_META } from './DeviceIcon';
+import { MapSelectorDropdown } from './MapSelectorDropdown';
 import { buildTopologyWorld, type BuiltTopologyWorld } from '../three/buildTopologyWorld';
 
 interface Walkthrough3DViewProps {
@@ -23,6 +24,7 @@ interface Walkthrough3DViewProps {
   inspectorOpen: boolean;
   isDark: boolean;
   onSelectMap: (mapId: string) => void;
+  onDeleteMap: (mapId: string) => void;
   onSelectNode: (nodeId: string | null) => void;
   onToggleInspector: (open?: boolean) => void;
 }
@@ -53,6 +55,7 @@ export function Walkthrough3DView({
   inspectorOpen,
   isDark,
   onSelectMap,
+  onDeleteMap,
   onSelectNode,
   onToggleInspector,
 }: Walkthrough3DViewProps) {
@@ -671,18 +674,14 @@ export function Walkthrough3DView({
           <div className="flex items-center justify-between gap-3 px-3 py-2 border-b border-slate-200 dark:border-neutral-800">
             <div className="flex items-center gap-2 flex-wrap">
               {/* Map Switcher */}
-              <select
-                aria-label="Select 3D topology map"
-                value={map.id}
-                onChange={(e) => onSelectMap(e.target.value)}
-                className="text-xs font-medium rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 px-2.5 py-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
-              >
-                {maps.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} ({m.nodes.length})
-                  </option>
-                ))}
-              </select>
+              <MapSelectorDropdown
+                activeMap={map}
+                maps={maps}
+                onSelectMap={onSelectMap}
+                onDeleteMap={onDeleteMap}
+                direction="up"
+                compact
+              />
 
               {/* Walk / Overview Mode Toggle */}
               <div className="inline-flex rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-100 dark:bg-neutral-900 p-0.5">

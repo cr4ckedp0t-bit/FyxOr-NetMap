@@ -24,6 +24,7 @@ import type {
   TopologyMap,
 } from '../types/network';
 import { DeviceIcon, OS_LABELS, ROLE_CHIP_STYLES, ROLE_LABELS, STATUS_META } from './DeviceIcon';
+import { MapSelectorDropdown } from './MapSelectorDropdown';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopologyCanvasProps {
@@ -37,6 +38,7 @@ interface TopologyCanvasProps {
   onToggleTheme: () => void;
   onSelectMap: (mapId: string) => void;
   onCreateNewMap: () => void;
+  onDeleteMap: (mapId: string) => void;
   onSelectNode: (nodeId: string | null) => void;
   onSelectLink: (linkId: string | null) => void;
   onMoveNode: (nodeId: string, x: number, y: number) => void;
@@ -66,6 +68,7 @@ export function TopologyCanvas({
   onToggleTheme,
   onSelectMap,
   onCreateNewMap,
+  onDeleteMap,
   onSelectNode,
   onSelectLink,
   onMoveNode,
@@ -278,28 +281,13 @@ export function TopologyCanvas({
       <div className="shrink-0 border-b border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 flex-wrap">
           <div className="flex items-center gap-1.5">
-            <label htmlFor="map-select" className="sr-only">
-              Active topology map
-            </label>
-            <select
-              id="map-select"
-              value={map.id}
-              onChange={(e) => {
-                if (e.target.value === '__new__') {
-                  onCreateNewMap();
-                } else {
-                  onSelectMap(e.target.value);
-                }
-              }}
-              className="h-9 px-3 text-sm font-medium rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
-            >
-              {maps.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.nodes.length})
-                </option>
-              ))}
-              <option value="__new__">+ Create Blank Map</option>
-            </select>
+            <MapSelectorDropdown
+              activeMap={map}
+              maps={maps}
+              onSelectMap={onSelectMap}
+              onCreateNewMap={onCreateNewMap}
+              onDeleteMap={onDeleteMap}
+            />
           </div>
 
           <div className="relative">
