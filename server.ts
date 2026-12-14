@@ -229,6 +229,14 @@ function netmaskToPrefix(mask: string): number {
   return count;
 }
 
+function getInterfacePriority(name: string): number {
+  const lower = name.toLowerCase();
+  if (/^(docker|br-|veth|virbr|cni|flannel|kube|podman|lxc|incus)/.test(lower)) return 3;
+  if (/^(tun|tap|wg|tailscale|zt|utun|ppp|vmnet|vbox)/.test(lower)) return 2;
+  if (/^(wl|wlan|wifi|wi-fi|en|eth|ethernet)/.test(lower)) return 0;
+  return 1;
+}
+
 function getLocalInterfaces(): Array<{ name: string; address: string; netmask: string; cidr: string }> {
   const ifaces = os.networkInterfaces();
   const out: Array<{ name: string; address: string; netmask: string; cidr: string }> = [];
@@ -249,6 +257,7 @@ function getLocalInterfaces(): Array<{ name: string; address: string; netmask: s
       });
     }
   }
+  out.sort((a, b) => getInterfacePriority(a.name) - getInterfacePriority(b.name));
   return out;
 }
 
@@ -272,21 +281,22 @@ async function readArpNeighbors(): Promise<Map<string, string>> {
     // Fallback below on non-proc systems
   }
 
-  if (arpMap.size === 0) {
-    try {
-      const { stdout } = await execFileAsync('ip', ['neigh', 'show'], { timeout: 1500 });
-      for (const line of stdout.split(/\r?\n/)) {
-        const match = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+.*?\blladdr\s+([0-9a-f:]{17})\s+(\S+)/i);
-        if (match && !/FAILED/i.test(match[3])) {
-          arpMap.set(match[1], match[2].toLowerCase());
-        }
+  // Always merge `ip neigh show` (Linux) when available so STALE/DELAY/PROBE neighbors with valid MACs are included
+  try {
+    const { stdout } = await execFileAsync('ip', ['-4', 'neigh', 'show'], { timeout: 1500 });
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+.*?\blladdr\s+([0-9a-f:]{17})\s+(\S+)/i);
+      if (match && !/^(FAILED|INCOMPLETE)$/i.test(match[3]) && match[2] !== '00:00:00:00:00:00') {
+        arpMap.set(match[1], match[2].toLowerCase());
       }
-    } catch {
+    }
+  } catch {
+    if (arpMap.size === 0) {
       try {
         const { stdout } = await execFileAsync('arp', ['-an'], { timeout: 1500 });
         for (const line of stdout.split(/\r?\n/)) {
           const match = line.match(/\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-f:]{17})/i);
-          if (match) {
+          if (match && match[2] !== '00:00:00:00:00:00') {
             arpMap.set(match[1], match[2].toLowerCase());
           }
         }
@@ -323,13 +333,16 @@ const PORT_SERVICE_NAMES: Record<number, string> = {
   995: 'pop3s',
   1080: 'socks',
   1194: 'openvpn',
+  1400: 'sonos',
   1433: 'ms-sql-s',
   1521: 'oracle',
   1883: 'mqtt',
+  1900: 'ssdp-upnp',
   2049: 'nfs',
   2375: 'docker',
   2376: 'docker-tls',
   3000: 'http-dev',
+  3001: 'webos-tv',
   3128: 'squid-http',
   3283: 'net-assistant',
   3306: 'mysql',
@@ -338,28 +351,41 @@ const PORT_SERVICE_NAMES: Record<number, string> = {
   4369: 'epmd',
   5000: 'upnp',
   5060: 'sip',
+  5353: 'mdns',
   5432: 'postgresql',
   5555: 'adb-wifi',
   5672: 'amqp',
   5900: 'vnc',
   6379: 'redis',
   6443: 'kubernetes-api',
+  6466: 'android-tv',
+  6467: 'android-tv-remote',
   7000: 'airplay',
   7001: 'afs3',
+  7100: 'airplay-mirror',
   8000: 'http-alt',
+  8001: 'samsung-tv',
+  8002: 'samsung-tv-tls',
+  8008: 'chromecast',
+  8009: 'googlecast',
+  8060: 'roku-ecp',
   8080: 'http-proxy',
   8081: 'http-alt',
   8443: 'https-alt',
   8888: 'http-alt',
   9000: 'cslistener',
+  9080: 'smart-tv',
   9090: 'prometheus',
   9100: 'jetdirect',
+  9197: 'samsung-upnp',
   9200: 'elasticsearch',
   9443: 'https-alt',
   10000: 'webmin',
   11211: 'memcache',
   27017: 'mongodb',
+  49152: 'upnp-media',
   51820: 'wireguard',
+  55000: 'smart-tv-control',
   62078: 'iphone-sync',
 };
 
@@ -674,6 +700,59 @@ const MAC_OUI_TABLE: Record<
   '84cca8': { vendor: 'Espressif IoT', category: 'iot' },
   'a4cf12': { vendor: 'Espressif IoT', category: 'iot' },
   'cc50e3': { vendor: 'Espressif IoT', category: 'iot' },
+  // Smart TVs & Streaming Media (LG, Sony, Roku, Vizio, Amazon Fire TV, TCL, Hisense, Sonos)
+  '00e091': { vendor: 'LG Electronics', category: 'iot' },
+  '14c913': { vendor: 'LG Electronics', category: 'iot' },
+  '203dbd': { vendor: 'LG Electronics', category: 'iot' },
+  '2c54cf': { vendor: 'LG Electronics', category: 'iot' },
+  '3c438e': { vendor: 'LG Electronics', category: 'iot' },
+  '58a2b5': { vendor: 'LG Electronics', category: 'iot' },
+  '64995d': { vendor: 'LG Electronics', category: 'iot' },
+  '785dc8': { vendor: 'LG Electronics', category: 'iot' },
+  'a823fe': { vendor: 'LG Electronics', category: 'iot' },
+  'b4e62a': { vendor: 'LG Electronics', category: 'iot' },
+  'c4366c': { vendor: 'LG Electronics', category: 'iot' },
+  'cc2d8c': { vendor: 'LG Electronics', category: 'iot' },
+  '00041f': { vendor: 'Sony', category: 'iot' },
+  '0013a9': { vendor: 'Sony', category: 'iot' },
+  '045d4b': { vendor: 'Sony', category: 'iot' },
+  '104fa8': { vendor: 'Sony', category: 'iot' },
+  '30f9ed': { vendor: 'Sony', category: 'iot' },
+  '544249': { vendor: 'Sony', category: 'iot' },
+  '78843c': { vendor: 'Sony', category: 'iot' },
+  'ac9b0a': { vendor: 'Sony', category: 'iot' },
+  'd8d43c': { vendor: 'Sony', category: 'iot' },
+  '080581': { vendor: 'Roku', category: 'iot' },
+  '20efbd': { vendor: 'Roku', category: 'iot' },
+  '84eaed': { vendor: 'Roku', category: 'iot' },
+  'ac3a7a': { vendor: 'Roku', category: 'iot' },
+  'b0a737': { vendor: 'Roku', category: 'iot' },
+  'b83e59': { vendor: 'Roku', category: 'iot' },
+  'c83a6b': { vendor: 'Roku', category: 'iot' },
+  'cc6da0': { vendor: 'Roku', category: 'iot' },
+  'd04d2c': { vendor: 'Roku', category: 'iot' },
+  'd83134': { vendor: 'Roku', category: 'iot' },
+  'dc3a5e': { vendor: 'Roku', category: 'iot' },
+  '00253c': { vendor: 'Vizio', category: 'iot' },
+  '34a84e': { vendor: 'Vizio', category: 'iot' },
+  'a48d3b': { vendor: 'Vizio', category: 'iot' },
+  'c49880': { vendor: 'Vizio', category: 'iot' },
+  '00bb3a': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '0c47c9': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '34d270': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '40b4cd': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '44650d': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '50dce7': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '6854fd': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '74c246': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '84d6d0': { vendor: 'Amazon Fire TV', category: 'iot' },
+  'a002dc': { vendor: 'Amazon Fire TV', category: 'iot' },
+  'fc65de': { vendor: 'Amazon Fire TV', category: 'iot' },
+  '000e58': { vendor: 'Sonos', category: 'iot' },
+  '5caafd': { vendor: 'Sonos', category: 'iot' },
+  '7828ca': { vendor: 'Sonos', category: 'iot' },
+  '949f3e': { vendor: 'Sonos', category: 'iot' },
+  'b8e937': { vendor: 'Sonos', category: 'iot' },
 };
 
 interface MacVendorLookup {
@@ -1018,6 +1097,337 @@ async function probePortBatch(
   return { openPorts, allResults, alive, minLatency };
 }
 
+function sanitizeNetworkLabel(input: string, maxLen = 80): string {
+  return input.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function buildMdnsPtrQuery(serviceName: string): Buffer {
+  const labels = serviceName.split('.').filter(Boolean);
+  const nameChunks: Buffer[] = [];
+  for (const label of labels) {
+    const lb = Buffer.from(label, 'utf8');
+    nameChunks.push(Buffer.from([lb.length]), lb);
+  }
+  nameChunks.push(Buffer.from([0x00]));
+  const header = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  // QTYPE=PTR (12), QCLASS=IN (1) with unicast-response bit (0x8001) so devices reply directly to our ephemeral port
+  const footer = Buffer.from([0x00, 0x0c, 0x80, 0x01]);
+  return Buffer.concat([header, ...nameChunks, footer]);
+}
+
+interface MulticastDeviceHint {
+  hostname?: string;
+  serverInfo?: string;
+  services: Set<string>;
+}
+
+function discoverSsdpDevices(
+  targetIpSet: Set<string>,
+  timeoutMs = 1500
+): Promise<Map<string, MulticastDeviceHint>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, MulticastDeviceHint>();
+    let settled = false;
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(retryTimer);
+      try {
+        sock.close();
+      } catch {
+        // Ignore close errors
+      }
+      resolve(found);
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    sock.on('error', () => finish());
+    sock.on('message', (msg, rinfo) => {
+      if (!targetIpSet.has(rinfo.address) || found.size >= 512) return;
+      const text = msg.toString('utf8');
+      const serverMatch = text.match(/^SERVER:\s*(.+)$/im);
+      const stMatch = text.match(/^ST:\s*(.+)$/im);
+      const usnMatch = text.match(/^USN:\s*(.+)$/im);
+      const existing = found.get(rinfo.address) ?? { services: new Set<string>() };
+      if (serverMatch && !existing.serverInfo) {
+        existing.serverInfo = sanitizeNetworkLabel(serverMatch[1], 100);
+      }
+      if (stMatch) {
+        existing.services.add(sanitizeNetworkLabel(stMatch[1], 80));
+      }
+      if (usnMatch) {
+        existing.services.add(sanitizeNetworkLabel(usnMatch[1], 80));
+      }
+      found.set(rinfo.address, existing);
+    });
+
+    const payloads = [
+      'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n',
+      'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n',
+    ].map((p) => Buffer.from(p, 'utf8'));
+
+    const sendAll = () => {
+      for (const payload of payloads) {
+        try {
+          sock.send(payload, 1900, '239.255.255.250');
+        } catch {
+          // Ignore multicast send failure
+        }
+      }
+    };
+
+    try {
+      sock.bind(0, () => {
+        try {
+          sock.setMulticastTTL(2);
+        } catch {
+          // Optional
+        }
+        sendAll();
+        retryTimer = setTimeout(sendAll, 320);
+      });
+    } catch {
+      finish();
+    }
+  });
+}
+
+function discoverMdnsDevices(
+  targetIpSet: Set<string>,
+  timeoutMs = 1600
+): Promise<Map<string, MulticastDeviceHint>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, MulticastDeviceHint>();
+    let settled = false;
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(retryTimer);
+      try {
+        sock.close();
+      } catch {
+        // Ignore
+      }
+      resolve(found);
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const recordHint = (ip: string, hostname?: string, service?: string) => {
+      if (!targetIpSet.has(ip) || found.size >= 512) return;
+      const entry = found.get(ip) ?? { services: new Set<string>() };
+      if (hostname) {
+        const cleanHost = sanitizeNetworkLabel(hostname.replace(/\.+$/, ''), 96);
+        if (cleanHost && !cleanHost.startsWith('_') && !entry.hostname) {
+          entry.hostname = cleanHost;
+        }
+      }
+      if (service) {
+        entry.services.add(sanitizeNetworkLabel(service, 80));
+      }
+      found.set(ip, entry);
+    };
+
+    sock.on('error', () => finish());
+    sock.on('message', (msg, rinfo) => {
+      try {
+        if (targetIpSet.has(rinfo.address)) {
+          recordHint(rinfo.address);
+        }
+        if (msg.length < 12) return;
+        const qdCount = msg.readUInt16BE(4);
+        const totalRr = msg.readUInt16BE(6) + msg.readUInt16BE(8) + msg.readUInt16BE(10);
+        if (totalRr === 0) return;
+
+        let offset = 12;
+        for (let q = 0; q < qdCount && offset < msg.length; q += 1) {
+          const decoded = decodeDnsName(msg, offset);
+          if (!decoded) return;
+          offset = decoded.nextOffset + 4;
+        }
+
+        const discoveredServices: string[] = [];
+        let senderHost: string | undefined;
+
+        for (let r = 0; r < totalRr && offset + 10 <= msg.length; r += 1) {
+          const nameDec = decodeDnsName(msg, offset);
+          if (!nameDec) break;
+          offset = nameDec.nextOffset;
+          if (offset + 10 > msg.length) break;
+          const rtype = msg.readUInt16BE(offset);
+          const rdlen = msg.readUInt16BE(offset + 8);
+          offset += 10;
+          if (offset + rdlen > msg.length) break;
+
+          if (rtype === 1 && rdlen === 4) {
+            // A record: maps a .local hostname directly to an IPv4 address
+            const ip = `${msg[offset]}.${msg[offset + 1]}.${msg[offset + 2]}.${msg[offset + 3]}`;
+            recordHint(ip, nameDec.name);
+            if (ip === rinfo.address && !senderHost) {
+              senderHost = nameDec.name;
+            }
+          } else if (rtype === 12) {
+            // PTR record
+            const ptrDec = decodeDnsName(msg, offset);
+            if (ptrDec?.name) {
+              discoveredServices.push(nameDec.name);
+              discoveredServices.push(ptrDec.name);
+            }
+          } else if (rtype === 33 && rdlen > 6) {
+            // SRV record: target hostname
+            const srvTarget = decodeDnsName(msg, offset + 6);
+            if (srvTarget?.name) {
+              if (!senderHost) senderHost = srvTarget.name;
+              discoveredServices.push(nameDec.name);
+            }
+          }
+          offset += rdlen;
+        }
+
+        if (targetIpSet.has(rinfo.address)) {
+          for (const svc of discoveredServices.slice(0, 12)) {
+            recordHint(rinfo.address, senderHost, svc);
+          }
+        }
+      } catch {
+        // Ignore malformed mDNS frame
+      }
+    });
+
+    const queries = [
+      '_services._dns-sd._udp.local',
+      '_airplay._tcp.local',
+      '_raop._tcp.local',
+      '_googlecast._tcp.local',
+      '_companion-link._tcp.local',
+      '_apple-mobdev2._tcp.local',
+      '_androidtvremote2._tcp.local',
+      '_hap._tcp.local',
+      '_spotify-connect._tcp.local',
+    ].map(buildMdnsPtrQuery);
+
+    const sendAll = () => {
+      for (const q of queries) {
+        try {
+          sock.send(q, 5353, '224.0.0.251');
+        } catch {
+          // Ignore multicast send failure
+        }
+      }
+    };
+
+    try {
+      sock.bind(0, () => {
+        try {
+          sock.setMulticastTTL(2);
+        } catch {
+          // Optional
+        }
+        sendAll();
+        retryTimer = setTimeout(sendAll, 360);
+      });
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function discoverAvahiCachedDevices(
+  targetIpSet: Set<string>
+): Promise<Map<string, MulticastDeviceHint>> {
+  const found = new Map<string, MulticastDeviceHint>();
+  if (process.platform !== 'linux') return found;
+  try {
+    const { stdout } = await execFileAsync('avahi-browse', ['-a', '-r', '-t', '-p'], {
+      timeout: 1100,
+      maxBuffer: 512 * 1024,
+    });
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.startsWith('=')) continue;
+      const parts = line.split(';');
+      // =;iface;IPv4;instance;type;domain;hostname;ip;port;txt
+      if (parts.length < 9) continue;
+      const instance = parts[3] || '';
+      const svcType = parts[4] || '';
+      const host = parts[6] || '';
+      const ip = parts[7] || '';
+      if (!targetIpSet.has(ip)) continue;
+      const entry = found.get(ip) ?? { services: new Set<string>() };
+      if (!entry.hostname && host) {
+        entry.hostname = sanitizeNetworkLabel(host.replace(/\.+$/, ''), 96);
+      }
+      if (svcType) entry.services.add(sanitizeNetworkLabel(svcType, 80));
+      if (instance) entry.services.add(sanitizeNetworkLabel(instance, 80));
+      found.set(ip, entry);
+    }
+  } catch {
+    // avahi-browse is optional
+  }
+  return found;
+}
+
+async function sendUdpWakeSweep(targetIps: string[]): Promise<void> {
+  const sock = dgram.createSocket('udp4');
+  sock.on('error', () => {
+    // Ignore transient UDP socket errors
+  });
+  const wakePayload = Buffer.from([0x00]);
+  const waveSize = 32;
+  try {
+    for (let i = 0; i < targetIps.length; i += waveSize) {
+      const wave = targetIps.slice(i, i + waveSize);
+      for (const ip of wave) {
+        try {
+          sock.send(wakePayload, 9, ip);
+        } catch {
+          // Ignore unreachable host errors
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    try {
+      sock.close();
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+async function pingLanHost(ip: string): Promise<number | null> {
+  if (!net.isIPv4(ip)) return null;
+  const started = process.hrtime.bigint();
+  try {
+    const args =
+      process.platform === 'win32'
+        ? ['-n', '1', '-w', '600', ip]
+        : process.platform === 'darwin'
+          ? ['-c', '1', '-W', '600', ip]
+          : ['-c', '1', '-W', '1', ip];
+    const { stdout } = await execFileAsync('ping', args, { timeout: 1150 });
+    const rttMatch = stdout.match(/time[=<]\s*([\d.]+)\s*ms/i);
+    if (rttMatch) {
+      const parsed = Number(rttMatch[1]);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.round(parsed * 10) / 10;
+      }
+    }
+    const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+    return Math.max(0.1, Math.round(elapsedMs * 10) / 10);
+  } catch {
+    return null;
+  }
+}
+
 async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
   const startedAt = Date.now();
   const match = cidrInput.trim().match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/);
@@ -1047,12 +1457,14 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
       targetIps.push(candidate);
     }
   }
+  const targetIpSet = new Set(targetIps);
 
   const localInterfaces = getLocalInterfaces();
   const localIps = new Set(localInterfaces.map((iface) => iface.address));
   const localHostname = os.hostname();
   const ports = requestedPorts.length > 0 ? requestedPorts : [22, 80, 443, 445, 3389, 8080];
-  const discoveryPorts = [22, 80, 443, 445, 3389, 5555, 5900, 62078];
+  // Includes mobile (iOS 62078, Android ADB 5555) & Smart TV / streaming ports (LG 3000, AirPlay 7000, Samsung 8001, Cast 8008/8009, Roku 8060, Android TV 6466)
+  const discoveryPorts = [22, 80, 443, 445, 3000, 3389, 5555, 5900, 6466, 7000, 8001, 8008, 8009, 8060, 62078];
   const localIsLaptop = await isLocalMachineLaptop();
 
   const hostState = new Map<
@@ -1060,35 +1472,122 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
     {
       openPorts: Array<{ port: number; service: string; latencyMs: number | null; banner?: string }>;
       aliveViaTcp: boolean;
+      aliveViaIcmp: boolean;
       minLatency: number | null;
     }
   >();
 
-  // Phase 1: Fast host reachability discovery across the subnet (ARP + quick TCP RST/connect check)
-  const batchSize = 48;
+  // Snapshot existing ARP neighbors BEFORE scanning 254 IPs (prevents Linux gc_thresh cache eviction from dropping sleeping phones/TVs)
+  const arpBefore = await readArpNeighbors();
+
+  // Launch active SSDP/UPnP (Smart TVs), mDNS/Bonjour (iPhones, Androids, Apple TV, Chromecast), and Avahi browse in parallel
+  const multicastPromise = Promise.all([
+    discoverSsdpDevices(targetIpSet, 1600),
+    discoverMdnsDevices(targetIpSet, 1700),
+    discoverAvahiCachedDevices(targetIpSet),
+  ]);
+
+  // Phase 1A: Paced UDP ARP-trigger wake sweep (triggers Layer-2 ARP resolution even on stealth-firewall phones/TVs)
+  await sendUdpWakeSweep(targetIps);
+  await new Promise((r) => setTimeout(r, 140));
+  const arpAfterUdp = await readArpNeighbors();
+
+  // Phase 1B: Batched ICMP ping sweep (wakes Wi-Fi DTIM power-save phones & Smart TVs and records RTT)
+  const pingBatchSize = 32;
+  for (let i = 0; i < targetIps.length; i += pingBatchSize) {
+    const batch = targetIps.slice(i, i + pingBatchSize);
+    await Promise.all(
+      batch.map(async (ip) => {
+        const rtt = await pingLanHost(ip);
+        if (rtt !== null) {
+          const prev = hostState.get(ip);
+          hostState.set(ip, {
+            openPorts: prev?.openPorts ?? [],
+            aliveViaTcp: Boolean(prev?.aliveViaTcp),
+            aliveViaIcmp: true,
+            minLatency: prev?.minLatency !== null && prev?.minLatency !== undefined ? Math.min(prev.minLatency, rtt) : rtt,
+          });
+        }
+      })
+    );
+  }
+  const arpAfterPing = await readArpNeighbors();
+
+  // Phase 1C: TCP reachability probes (420ms timeout + smaller batches so Wi-Fi devices have time to wake & reply)
+  const batchSize = 24;
   for (let i = 0; i < targetIps.length; i += batchSize) {
     const batch = targetIps.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (ip) => {
-        const quick = await Promise.all(discoveryPorts.map((p) => probeLanPort(ip, p, 240)));
+        const quick = await Promise.all(discoveryPorts.map((p) => probeLanPort(ip, p, 420)));
         const latencies = quick.map((r) => r.latencyMs).filter((ms): ms is number => ms !== null);
         const minLatency = latencies.length > 0 ? Math.min(...latencies) : null;
         if (quick.some((r) => r.alive)) {
+          const prev = hostState.get(ip);
+          const mergedMin =
+            prev?.minLatency !== null && prev?.minLatency !== undefined && minLatency !== null
+              ? Math.min(prev.minLatency, minLatency)
+              : minLatency ?? prev?.minLatency ?? null;
           hostState.set(ip, {
-            openPorts: [],
+            openPorts: prev?.openPorts ?? [],
             aliveViaTcp: true,
-            minLatency,
+            aliveViaIcmp: Boolean(prev?.aliveViaIcmp),
+            minLatency: mergedMin,
           });
         }
       })
     );
   }
 
-  // Re-read ARP cache after Phase 1 probes populate fresh neighbor entries
-  const arpAfter = await readArpNeighbors();
+  // Allow lagging Wi-Fi DTIM ARP replies to settle before final neighbor table read
+  await new Promise((r) => setTimeout(r, 220));
+  const [ssdpMap, mdnsMap, avahiMap] = await multicastPromise;
+  const arpAfterTcp = await readArpNeighbors();
+
+  // Merge all ARP snapshots taken during the scan (before/after UDP/after ping/after TCP)
+  const arpMerged = new Map<string, string>();
+  for (const [ip, mac] of arpAfterUdp.entries()) arpMerged.set(ip, mac);
+  for (const [ip, mac] of arpAfterPing.entries()) arpMerged.set(ip, mac);
+  for (const [ip, mac] of arpAfterTcp.entries()) arpMerged.set(ip, mac);
+
+  // Re-verify any pre-existing ARP neighbors in this subnet that might have been evicted during the 254-IP sweep
+  const preExistingToVerify = targetIps.filter((ip) => arpBefore.has(ip) && !arpMerged.has(ip) && !hostState.has(ip));
+  if (preExistingToVerify.length > 0) {
+    await sendUdpWakeSweep(preExistingToVerify);
+    await Promise.all(
+      preExistingToVerify.map(async (ip) => {
+        const rtt = await pingLanHost(ip);
+        if (rtt !== null) {
+          hostState.set(ip, { openPorts: [], aliveViaTcp: false, aliveViaIcmp: true, minLatency: rtt });
+        }
+      })
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const arpVerify = await readArpNeighbors();
+    for (const ip of preExistingToVerify) {
+      const verifiedMac = arpVerify.get(ip) ?? arpBefore.get(ip);
+      if (verifiedMac && (arpVerify.has(ip) || hostState.has(ip) || ssdpMap.has(ip) || mdnsMap.has(ip) || avahiMap.has(ip))) {
+        arpMerged.set(ip, verifiedMac);
+      }
+    }
+  }
+  // Ensure MAC is populated for any host discovered via multicast/ping/TCP even if evicted later
+  for (const [ip, mac] of arpBefore.entries()) {
+    if (!arpMerged.has(ip) && (hostState.has(ip) || ssdpMap.has(ip) || mdnsMap.has(ip) || avahiMap.has(ip))) {
+      arpMerged.set(ip, mac);
+    }
+  }
+
   const discoveredIps = new Set<string>();
   for (const ip of targetIps) {
-    if (hostState.has(ip) || arpAfter.has(ip) || localIps.has(ip)) {
+    if (
+      hostState.has(ip) ||
+      arpMerged.has(ip) ||
+      ssdpMap.has(ip) ||
+      mdnsMap.has(ip) ||
+      avahiMap.has(ip) ||
+      localIps.has(ip)
+    ) {
       discoveredIps.add(ip);
     }
   }
@@ -1096,14 +1595,25 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
   const orderedIps = Array.from(discoveredIps).sort((a, b) => ipv4ToInt(a) - ipv4ToInt(b));
 
   // Phase 2: Deep port sweep ONLY on discovered live hosts using bounded concurrency
-  const portTimeout = ports.length > 1024 ? 170 : 250;
+  // For stealth-firewall hosts (0 TCP responses in Phase 1) during Full 65,535 scans, scan a priority list of standard/mobile/TV ports so full scans don't stall for minutes on silent drops
+  const stealthPriorityPortSet = new Set<number>([
+    ...Object.keys(PORT_SERVICE_NAMES).map(Number),
+    ...discoveryPorts,
+    81, 82, 444, 554, 1900, 3001, 5001, 5357, 6467, 7100, 8002, 8082, 8088, 8090, 8123, 9080, 9197, 49152, 49153, 52235, 55000,
+  ]);
+  const portTimeout = ports.length > 1024 ? 170 : 260;
   const portConcurrency = ports.length > 1024 ? 220 : 64;
   for (const ip of orderedIps) {
-    const scanRes = await probePortBatch(ip, ports, portConcurrency, portTimeout, false);
     const prev = hostState.get(ip);
+    const effectivePorts =
+      ports.length > 4096 && !prev?.aliveViaTcp
+        ? ports.filter((p) => stealthPriorityPortSet.has(p))
+        : ports;
+    const scanRes = await probePortBatch(ip, effectivePorts.length > 0 ? effectivePorts : discoveryPorts, portConcurrency, portTimeout, false);
     hostState.set(ip, {
       openPorts: scanRes.openPorts,
       aliveViaTcp: Boolean(prev?.aliveViaTcp || scanRes.alive),
+      aliveViaIcmp: Boolean(prev?.aliveViaIcmp),
       minLatency: scanRes.minLatency ?? prev?.minLatency ?? null,
     });
   }
@@ -1112,15 +1622,26 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
 
   const hosts = orderedIps.map((ip, idx) => {
     const state = hostState.get(ip);
-    const mac = arpAfter.get(ip);
+    const mac = arpMerged.get(ip);
     const vendorInfo = lookupMacVendor(mac);
+    const ssdpInfo = ssdpMap.get(ip);
+    const mdnsInfo = mdnsMap.get(ip);
+    const avahiInfo = avahiMap.get(ip);
     const openPorts = state?.openPorts ?? [];
     const portNums = new Set(openPorts.map((p) => p.port));
     const isLocalHost = localIps.has(ip);
     const lastOctet = Number(ip.split('.')[3]);
     const isGateway = !isLocalHost && (lastOctet === 1 || lastOctet === 254);
 
-    const rdns = reverseNames[idx];
+    const multicastServices = [
+      ...(ssdpInfo ? Array.from(ssdpInfo.services) : []),
+      ...(ssdpInfo?.serverInfo ? [ssdpInfo.serverInfo] : []),
+      ...(mdnsInfo ? Array.from(mdnsInfo.services) : []),
+      ...(avahiInfo ? Array.from(avahiInfo.services) : []),
+    ].join(' ');
+    const multicastLower = multicastServices.toLowerCase();
+
+    const rdns = reverseNames[idx] || avahiInfo?.hostname || mdnsInfo?.hostname || null;
     const hostname = isLocalHost
       ? localHostname
       : rdns || (isGateway ? `gateway-${ip.split('.').slice(2).join('-')}` : `host-${ip.split('.').slice(2).join('-')}`);
@@ -1139,15 +1660,40 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
       portNums.has(27017) ||
       portNums.has(8080) ||
       portNums.has(3000);
-    const hasIotPort = portNums.has(9100) || portNums.has(631) || portNums.has(1883);
+    const hasTvPort =
+      portNums.has(7000) ||
+      portNums.has(7100) ||
+      portNums.has(8001) ||
+      portNums.has(8002) ||
+      portNums.has(8008) ||
+      portNums.has(8009) ||
+      portNums.has(8060) ||
+      portNums.has(3001) ||
+      portNums.has(6466) ||
+      portNums.has(6467) ||
+      portNums.has(9197) ||
+      portNums.has(55000);
+    const hasIotPort = portNums.has(9100) || portNums.has(631) || portNums.has(1883) || portNums.has(1400) || hasTvPort;
     const hasDatabasePort = portNums.has(5432) || portNums.has(3306) || portNums.has(6379) || portNums.has(27017);
     const hasWebServerPair = portNums.has(80) && portNums.has(443);
+
+    const tvRegex =
+      /(smart[\s_-]?tv|\btv\b|roku|webos|tizen|bravia|chromecast|googlecast|_googlecast|androidtv|_androidtvremote|fire[\s_-]?tv|apple[\s_-]?tv|vizio|hisense|tcl|shield|dial-multiscreen|mediarenderer|samsung.*upnp|lg.*tv)/i;
     const phoneNameRegex =
       /(iphone|ipad|pixel|galaxy|android|oneplus|xiaomi|redmi|poco|moto|motorola|huawei|honor|oppo|vivo|realme|\bphone\b|\bmobile\b|\bsm-[gsafn]\d)/i;
+    const mdnsPhoneHint = /(_apple-mobdev2|_rdlink)/i.test(multicastLower);
     const laptopNameRegex =
       /(macbook|mbp|mba|laptop|notebook|thinkpad|ideapad|yoga|xps|latitude|inspiron|elitebook|probook|pavilion|envy|spectre|zenbook|vivobook|zephyrus|chromebook|surface|framework|matebook|\bgram\b)/i;
     const desktopMacRegex = /(imac|mac-mini|macmini|mac-studio|mac-pro)/i;
     const desktopPcRegex = /(desktop|tower|optiplex|workstation|server|nas|proxmox|homelab|docker|k8s|\bpi\b|raspberry)/i;
+
+    const isSmartTv =
+      !isLocalHost &&
+      !isGateway &&
+      (hasTvPort ||
+        tvRegex.test(hostLower) ||
+        tvRegex.test(multicastLower) ||
+        (vendorInfo?.vendor && /^(LG Electronics|Roku|Vizio|Amazon Fire TV|Sony)$/i.test(vendorInfo.vendor) && !hasServerOrDesktopPort));
 
     let role: 'router' | 'database' | 'server' | 'workstation' | 'laptop' | 'phone' | 'access_point' | 'storage' | 'iot' = 'workstation';
     let osGuess: 'linux' | 'windows' | 'macos' | 'ios' | 'android' | 'embedded' | 'unknown' = 'unknown';
@@ -1156,7 +1702,31 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
     if (isGateway || (portNums.has(53) && (portNums.has(80) || portNums.has(443)))) {
       role = 'router';
       osGuess = 'embedded';
-    } else if (!isLocalHost && (portNums.has(62078) || /\b(iphone|ipad)\b|iphone|ipad/i.test(hostLower))) {
+    } else if (isSmartTv) {
+      role = 'iot';
+      if (portNums.has(6466) || portNums.has(6467) || /androidtv|google tv|shield/i.test(`${hostLower} ${multicastLower}`)) {
+        osGuess = 'android';
+        osVersion = 'Smart TV (Android / Google TV)';
+      } else if (portNums.has(8060) || /roku/i.test(`${hostLower} ${multicastLower} ${vendorInfo?.vendor ?? ''}`)) {
+        osGuess = 'embedded';
+        osVersion = 'Smart TV (Roku OS)';
+      } else if (portNums.has(3001) || /webos|lg electronics/i.test(`${hostLower} ${multicastLower} ${vendorInfo?.vendor ?? ''}`)) {
+        osGuess = 'embedded';
+        osVersion = 'Smart TV (LG WebOS)';
+      } else if (portNums.has(8001) || portNums.has(8002) || portNums.has(9197) || /tizen|samsung/i.test(`${hostLower} ${multicastLower} ${vendorInfo?.vendor ?? ''}`)) {
+        osGuess = 'embedded';
+        osVersion = 'Smart TV (Samsung Tizen)';
+      } else if (portNums.has(8008) || portNums.has(8009) || /chromecast|googlecast/i.test(`${hostLower} ${multicastLower}`)) {
+        osGuess = 'embedded';
+        osVersion = 'Smart TV / Google Cast';
+      } else if (portNums.has(7000) || portNums.has(7100) || /airplay|apple.?tv/i.test(`${hostLower} ${multicastLower}`)) {
+        osGuess = 'embedded';
+        osVersion = 'Smart TV / AirPlay';
+      } else {
+        osGuess = 'embedded';
+        osVersion = vendorInfo?.vendor ? `Smart TV (${vendorInfo.vendor})` : 'Smart TV / Media';
+      }
+    } else if (!isLocalHost && (portNums.has(62078) || mdnsPhoneHint || /\b(iphone|ipad)\b|iphone|ipad/i.test(hostLower))) {
       role = 'phone';
       osGuess = 'ios';
       osVersion = portNums.has(62078) ? 'iOS (Lockdownd)' : 'iOS';
@@ -1223,7 +1793,7 @@ async function scanLocalSubnet(cidrInput: string, requestedPorts: number[]) {
 
     const detectionMethod: 'arp' | 'tcp' | 'arp+tcp' | 'local' = isLocalHost
       ? 'local'
-      : mac && state?.aliveViaTcp
+      : mac && (state?.aliveViaTcp || state?.aliveViaIcmp)
         ? 'arp+tcp'
         : mac
           ? 'arp'
@@ -1635,7 +2205,7 @@ async function createServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, version: '2.3.0', features: ['3d-walk', 'glb-export', 'monitoring'] });
+    res.json({ ok: true, version: '2.3.1', features: ['3d-walk', 'glb-export', 'monitoring', 'packets', 'ssdp-mdns-lan'] });
   });
 
   app.get('/api/capabilities', (req: Request, res: Response) => {

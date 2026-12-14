@@ -553,7 +553,7 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
                     </span>
                     <div className="flex flex-wrap items-center gap-2">
                       <a
-                        href="/api/download/linux-bundle.tar.gz?v=2.3.0"
+                        href="/api/download/linux-bundle.tar.gz?v=2.3.1"
                         download="fyxor-netmap-linux.tar.gz"
                         className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 text-[11px] font-medium flex items-center gap-1.5"
                       >
