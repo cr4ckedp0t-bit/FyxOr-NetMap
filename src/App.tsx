@@ -10,6 +10,7 @@ const Walkthrough3DView = lazy(() =>
   import('./components/Walkthrough3DView').then((mod) => ({ default: mod.Walkthrough3DView }))
 );
 import { MonitorView } from './components/MonitorView';
+import { PacketSnifferView } from './components/PacketSnifferView';
 import { DiscoveryView } from './components/DiscoveryView';
 import { InventoryView } from './components/InventoryView';
 import { ImportView } from './components/ImportView';
@@ -17,6 +18,7 @@ import { AddHostModal, ExportModal } from './components/Modals';
 import { OfflineBanner } from './components/PWAInstallButton';
 
 import { useNetworkMonitor } from './hooks/useNetworkMonitor';
+import { usePacketSniffer } from './hooks/usePacketSniffer';
 import { sanitizeImportedTopology } from './utils/parsers';
 
 const STORAGE_KEY = 'fyxor_netmap_workspace_v2';
@@ -125,6 +127,11 @@ export default function App() {
   const monitor = useNetworkMonitor({
     activeMap,
     onUpdateNodesBatch: handleUpdateNodesBatch,
+  });
+
+  const packetSniffer = usePacketSniffer({
+    activeMap,
+    isPacketsViewActive: activeView === 'packets',
   });
 
   const monitorIssueCount = useMemo(
@@ -378,6 +385,7 @@ export default function App() {
         onOpenExport={() => setShowExport(true)}
         monitoringEnabled={monitor.config.enabled}
         monitorIssueCount={monitorIssueCount}
+        packetCaptureActive={packetSniffer.capturing}
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
@@ -530,6 +538,30 @@ export default function App() {
               setActiveView('topology');
             }}
             onJumpToDiscover={() => setActiveView('discover')}
+          />
+        )}
+
+        {activeView === 'packets' && (
+          <PacketSnifferView
+            map={activeMap}
+            packets={packetSniffer.packets}
+            timeline={packetSniffer.timeline}
+            capturing={packetSniffer.capturing}
+            profile={packetSniffer.profile}
+            speedMultiplier={packetSniffer.speedMultiplier}
+            interfaceId={packetSniffer.interfaceId}
+            interfaces={packetSniffer.interfaces}
+            onChangeProfile={packetSniffer.setProfile}
+            onChangeSpeed={packetSniffer.setSpeedMultiplier}
+            onChangeInterface={packetSniffer.setInterfaceId}
+            onToggleCapturing={packetSniffer.toggleCapturing}
+            onCaptureBurst={packetSniffer.captureBurst}
+            onClearBuffer={packetSniffer.clearBuffer}
+            onInspectNode={(id) => {
+              setSelectedNodeId(id);
+              setSelectedLinkId(null);
+              setActiveView('topology');
+            }}
           />
         )}
 
