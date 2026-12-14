@@ -63,13 +63,76 @@ function loadConfig(): MonitorConfig {
   }
 }
 
+function sanitizeMonitorEvents(rawList: unknown): MonitorEvent[] {
+  if (!Array.isArray(rawList)) return [];
+  const validStatuses = new Set<NodeStatus>(['up', 'degraded', 'down', 'unknown']);
+  const validSeverities = new Set(['critical', 'warning', 'resolved', 'info']);
+  const out: MonitorEvent[] = [];
+
+  for (const raw of rawList.slice(0, 200)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 96) : '';
+    const mapId = typeof item.mapId === 'string' ? item.mapId.trim().slice(0, 80) : '';
+    const nodeId = typeof item.nodeId === 'string' ? item.nodeId.trim().slice(0, 96) : '';
+    const hostname = typeof item.hostname === 'string' ? item.hostname.trim().slice(0, 128) : '';
+    const ip = typeof item.ip === 'string' ? item.ip.trim().slice(0, 64) : '';
+    const message = typeof item.message === 'string' ? item.message.trim().slice(0, 200) : '';
+    const timestamp = typeof item.timestamp === 'string' ? item.timestamp.trim().slice(0, 48) : '';
+    if (!id || !nodeId || !hostname || !message || !timestamp) continue;
+    if (id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+
+    const prevStatus = validStatuses.has(item.previousStatus as NodeStatus)
+      ? (item.previousStatus as NodeStatus)
+      : 'unknown';
+    const nextStatus = validStatuses.has(item.nextStatus as NodeStatus)
+      ? (item.nextStatus as NodeStatus)
+      : 'unknown';
+    const severity = validSeverities.has(String(item.severity))
+      ? (item.severity as MonitorEvent['severity'])
+      : 'info';
+    const latencyMs =
+      typeof item.latencyMs === 'number' && Number.isFinite(item.latencyMs) && item.latencyMs >= 0
+        ? Math.round(item.latencyMs * 10) / 10
+        : null;
+    const servicePort =
+      typeof item.servicePort === 'number' &&
+      Number.isInteger(item.servicePort) &&
+      item.servicePort >= 1 &&
+      item.servicePort <= 65535
+        ? item.servicePort
+        : undefined;
+    const serviceName =
+      typeof item.serviceName === 'string' && item.serviceName.trim()
+        ? item.serviceName.trim().slice(0, 48)
+        : undefined;
+    const simulated = typeof item.simulated === 'boolean' ? item.simulated : undefined;
+
+    out.push({
+      id,
+      mapId,
+      nodeId,
+      hostname,
+      ip,
+      severity,
+      previousStatus: prevStatus,
+      nextStatus,
+      latencyMs,
+      servicePort,
+      serviceName,
+      timestamp,
+      message,
+      simulated,
+    });
+  }
+  return out;
+}
+
 function loadEvents(): MonitorEvent[] {
   try {
     const raw = localStorage.getItem(MONITOR_EVENTS_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.slice(0, 200) as MonitorEvent[];
+    return sanitizeMonitorEvents(JSON.parse(raw));
   } catch {
     return [];
   }

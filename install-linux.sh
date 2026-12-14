@@ -36,8 +36,8 @@ cd "${APP_DIR}"
 export npm_config_legacy_peer_deps=true
 npm install --omit=dev --no-audit --no-fund
 
-if [ ! -f "${APP_DIR}/dist/index.html" ]; then
-  echo "==> Building frontend bundle..."
+if [ ! -f "${APP_DIR}/dist/index.html" ] || [ ! -f "${APP_DIR}/dist/server.mjs" ]; then
+  echo "==> Building application bundle..."
   npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
   npm run build
 fi
@@ -45,7 +45,8 @@ fi
 if [ "${WITH_ELECTRON}" -eq 1 ]; then
   echo "==> Installing Electron desktop wrapper in ${APP_DIR}/desktop..."
   cd "${APP_DIR}/desktop"
-  npm install
+  rm -f package-lock.json
+  npm_config_engine_strict=false npm install --no-audit --no-fund
   cd "${APP_DIR}"
 fi
 
@@ -61,8 +62,36 @@ APP_DIR="${APP_DIR}"
 PORT="\${FYXOR_PORT:-${PORT}}"
 URL="http://127.0.0.1:\${PORT}"
 
-if [ -x "\${APP_DIR}/desktop/node_modules/.bin/electron" ]; then
-  exec "\${APP_DIR}/desktop/node_modules/.bin/electron" "\${APP_DIR}/desktop" "\$@"
+STATE_DIR="\${XDG_STATE_HOME:-\$HOME/.local/state}/fyxor-netmap"
+mkdir -p "\${STATE_DIR}"
+chmod 700 "\${STATE_DIR}"
+
+ELECTRON_BIN="\${APP_DIR}/desktop/node_modules/.bin/electron"
+ELECTRON_DIST_BIN="\${APP_DIR}/desktop/node_modules/electron/dist/electron"
+ELECTRON_SANDBOX="\${APP_DIR}/desktop/node_modules/electron/dist/chrome-sandbox"
+
+if [ -x "\${ELECTRON_BIN}" ] && [ -x "\${ELECTRON_DIST_BIN}" ]; then
+  ELECTRON_SANDBOX_FLAG=""
+  if [ ! -u "\${ELECTRON_SANDBOX}" ]; then
+    ELECTRON_SANDBOX_FLAG="--no-sandbox"
+  fi
+  ELECTRON_LOG="\${STATE_DIR}/electron.log"
+  STARTED_AT=\$(date +%s)
+  set +e
+  if [ -n "\${ELECTRON_SANDBOX_FLAG}" ]; then
+    "\${ELECTRON_BIN}" "\${ELECTRON_SANDBOX_FLAG}" "\${APP_DIR}/desktop" "\$@" 2>"\${ELECTRON_LOG}"
+  else
+    "\${ELECTRON_BIN}" "\${APP_DIR}/desktop" "\$@" 2>"\${ELECTRON_LOG}"
+  fi
+  ELECTRON_EXIT=\$?
+  set -e
+  ENDED_AT=\$(date +%s)
+  ELAPSED=\$((ENDED_AT - STARTED_AT))
+  if [ "\${ELECTRON_EXIT}" -eq 0 ] || [ "\${ELAPSED}" -ge 6 ]; then
+    exit "\${ELECTRON_EXIT}"
+  fi
+  echo "Electron failed to start (exit \${ELECTRON_EXIT}); falling back to browser mode. See \${ELECTRON_LOG}" >&2
+  tail -n 10 "\${ELECTRON_LOG}" >&2 || true
 fi
 
 is_healthy() {
@@ -70,23 +99,30 @@ is_healthy() {
 }
 
 if ! is_healthy; then
-  NODE_MAJOR=\$(node -p "process.versions.node.split('.')[0]")
-  NODE_MINOR=\$(node -p "process.versions.node.split('.')[1]")
-  NODE_FLAGS=()
-  if [ "\${NODE_MAJOR}" -eq 22 ] && [ "\${NODE_MINOR}" -ge 6 ] && [ "\${NODE_MINOR}" -lt 18 ]; then
-    NODE_FLAGS=(--experimental-strip-types)
-  fi
-
-  STATE_DIR="\${XDG_STATE_HOME:-\$HOME/.local/state}/fyxor-netmap"
-  mkdir -p "\${STATE_DIR}"
-  chmod 700 "\${STATE_DIR}"
   LOG_FILE="\${STATE_DIR}/server.log"
 
   cd "\${APP_DIR}"
-  if [ "\${NODE_MAJOR}" -ge 22 ]; then
-    HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${NODE_FLAGS[@]}" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+  if [ -f "\${APP_DIR}/dist/server.mjs" ]; then
+    HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${APP_DIR}/dist/server.mjs" >"\${LOG_FILE}" 2>&1 &
   else
-    HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup npx tsx "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+    NODE_MAJOR=\$(node -p "process.versions.node.split('.')[0]")
+    NODE_MINOR=\$(node -p "process.versions.node.split('.')[1]")
+    NODE_STRIP_FLAG=""
+    if [ "\${NODE_MAJOR}" -eq 22 ] && [ "\${NODE_MINOR}" -ge 6 ] && [ "\${NODE_MINOR}" -lt 18 ]; then
+      NODE_STRIP_FLAG="--experimental-strip-types"
+    fi
+
+    if [ "\${NODE_MAJOR}" -ge 22 ] && { [ "\${NODE_MAJOR}" -gt 22 ] || [ "\${NODE_MINOR}" -ge 6 ]; }; then
+      if [ -n "\${NODE_STRIP_FLAG}" ]; then
+        HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${NODE_STRIP_FLAG}" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+      else
+        HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+      fi
+    elif [ -x "\${APP_DIR}/node_modules/.bin/tsx" ]; then
+      HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup "\${APP_DIR}/node_modules/.bin/tsx" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+    else
+      HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup npx --yes tsx "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+    fi
   fi
 
   for _ in \$(seq 1 40); do
@@ -95,6 +131,12 @@ if ! is_healthy; then
     fi
     sleep 0.25
   done
+
+  if ! is_healthy; then
+    echo "FyxOr NetMap backend failed to start. Check log: \${LOG_FILE}" >&2
+    tail -n 20 "\${LOG_FILE}" >&2 || true
+    exit 1
+  fi
 fi
 
 for browser in google-chrome chromium chromium-browser microsoft-edge brave-browser; do
@@ -126,12 +168,16 @@ StartupNotify=true
 StartupWMClass=FyxOr NetMap
 EOF
 
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "${APP_DIR}/(dist/server\\.mjs|server\\.ts)" >/dev/null 2>&1 || true
+fi
+
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true
 fi
 
 echo ""
-echo "FyxOr NetMap installed successfully!"
+echo "FyxOr NetMap v2.3.0 installed successfully!"
 echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
 echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
 echo "  - Tip: make sure ~/.local/bin is in your PATH."

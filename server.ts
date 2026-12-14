@@ -17,6 +17,7 @@ import zlib from 'node:zlib';
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.basename(__dirname) === 'dist' ? path.resolve(__dirname, '..') : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
 const BIND_HOST = process.env.HOST?.trim() || '0.0.0.0';
@@ -1336,19 +1337,48 @@ function inspectTlsCert(ip: string, servername: string, port = 443): Promise<{ s
   });
 }
 
+const ALLOWED_SERVER_ORIGINS = String(process.env.FYXOR_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+function isValidHostHeaderSyntax(hostHeader: string): boolean {
+  return /^(?:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i.test(
+    hostHeader.trim()
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isAllowedApiOrigin(originHeader: string | undefined, reqHostHeader: string | undefined): boolean {
   if (!originHeader) return true;
+  if (originHeader === 'null') return false;
   try {
     const parsed = new URL(originHeader);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    if (reqHostHeader && parsed.host.toLowerCase() === reqHostHeader.toLowerCase()) {
+    const hostLower = parsed.hostname.toLowerCase();
+    if (['localhost', '127.0.0.1', '[::1]'].includes(hostLower)) {
       return true;
     }
-    if (['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname.toLowerCase())) {
+    if (
+      parsed.protocol === 'https:' &&
+      /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(hostLower)
+    ) {
       return true;
     }
-    if (parsed.protocol === 'https:' && /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(parsed.hostname)) {
+    if (ALLOWED_SERVER_ORIGINS.includes(parsed.origin)) {
       return true;
+    }
+    if (
+      reqHostHeader &&
+      isValidHostHeaderSyntax(reqHostHeader) &&
+      parsed.host.toLowerCase() === reqHostHeader.trim().toLowerCase()
+    ) {
+      if (!isCloudRuntime() || /\.run\.app$/i.test(hostLower)) {
+        return true;
+      }
     }
     return false;
   } catch {
@@ -1358,18 +1388,36 @@ function isAllowedApiOrigin(originHeader: string | undefined, reqHostHeader: str
 
 const probeRateBuckets = new Map<string, number[]>();
 const monitorRateBuckets = new Map<string, number[]>();
+const downloadRateBuckets = new Map<string, number[]>();
 const PROBE_RATE_WINDOW_MS = 60_000;
 const PROBE_RATE_MAX = 30;
 const MONITOR_RATE_MAX = 60;
+const DOWNLOAD_RATE_MAX = 12;
 let activeHeavyScanCount = 0;
 let activeMonitorSweepCount = 0;
+let activeDownloadCount = 0;
+
+function getClientIpKey(req: Request): string {
+  if (isCloudRuntime()) {
+    const xff = req.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+    if (typeof raw === 'string' && raw.trim()) {
+      const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+      const rightmost = parts[parts.length - 1];
+      if (rightmost && net.isIP(rightmost)) {
+        return rightmost;
+      }
+    }
+  }
+  return req.socket.remoteAddress ?? 'local';
+}
 
 function checkBucketRateLimit(
   buckets: Map<string, number[]>,
   req: Request,
   maxRequests: number
 ): boolean {
-  const clientKey = req.socket.remoteAddress ?? 'local';
+  const clientKey = getClientIpKey(req);
   const now = Date.now();
   const prev = (buckets.get(clientKey) ?? []).filter((ts) => now - ts < PROBE_RATE_WINDOW_MS);
   if (prev.length >= maxRequests) {
@@ -1377,9 +1425,20 @@ function checkBucketRateLimit(
     return false;
   }
   prev.push(now);
+  buckets.delete(clientKey);
   buckets.set(clientKey, prev);
   if (buckets.size > 512) {
-    buckets.clear();
+    for (const [k, stamps] of buckets.entries()) {
+      const fresh = stamps.filter((ts) => now - ts < PROBE_RATE_WINDOW_MS);
+      if (fresh.length === 0) {
+        buckets.delete(k);
+      }
+    }
+    while (buckets.size > 512) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      buckets.delete(oldestKey);
+    }
   }
   return true;
 }
@@ -1390,6 +1449,10 @@ function checkProbeRateLimit(req: Request): boolean {
 
 function checkMonitorRateLimit(req: Request): boolean {
   return checkBucketRateLimit(monitorRateBuckets, req, MONITOR_RATE_MAX);
+}
+
+function checkDownloadRateLimit(req: Request): boolean {
+  return checkBucketRateLimit(downloadRateBuckets, req, DOWNLOAD_RATE_MAX);
 }
 
 function probeMonitorPort(
@@ -1444,9 +1507,22 @@ function probeMonitorHttp(
   error?: string;
 }> {
   const checkMode: 'http' | 'https' = useHttps ? 'https' : 'http';
+  if (/[\r\n\s\x00-\x1f]/.test(hostname)) {
+    return Promise.resolve({
+      port,
+      open: false,
+      alive: false,
+      latencyMs: null,
+      checkMode,
+      httpStatus: null,
+      error: 'Invalid hostname header.',
+    });
+  }
   return new Promise((resolve) => {
     const started = process.hrtime.bigint();
     let settled = false;
+    const budgetMs = Math.max(timeoutMs, 1500);
+    let reqRef: http.ClientRequest | null = null;
 
     const finish = (
       open: boolean,
@@ -1456,6 +1532,7 @@ function probeMonitorHttp(
     ) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadlineTimer);
       const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
       const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
       resolve({
@@ -1469,12 +1546,17 @@ function probeMonitorHttp(
       });
     };
 
+    const deadlineTimer = setTimeout(() => {
+      reqRef?.destroy();
+      finish(false, false, null, 'HTTP request timed out');
+    }, budgetMs + 400);
+
     const reqOpts: http.RequestOptions & https.RequestOptions = {
       host: ip,
       port,
       path: '/',
       method: 'HEAD',
-      timeout: Math.max(timeoutMs, 1500),
+      timeout: budgetMs,
       servername: useHttps && !net.isIP(hostname) ? hostname : undefined,
       rejectUnauthorized: false,
       headers: {
@@ -1494,6 +1576,7 @@ function probeMonitorHttp(
         code !== null && code >= 400 ? `HTTP ${code}` : undefined
       );
     });
+    reqRef = req;
 
     req.on('timeout', () => {
       req.destroy();
@@ -1552,7 +1635,7 @@ async function createServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, version: '2.2.0', features: ['3d-walk', 'glb-export', 'monitoring'] });
+    res.json({ ok: true, version: '2.3.0', features: ['3d-walk', 'glb-export', 'monitoring'] });
   });
 
   app.get('/api/capabilities', (req: Request, res: Response) => {
@@ -1585,7 +1668,7 @@ async function createServer() {
     const items: string[] = [];
     for (const item of BUNDLE_CANDIDATES) {
       try {
-        await fs.access(path.join(__dirname, item));
+        await fs.access(path.join(ROOT_DIR, item));
         items.push(item);
       } catch {
         // Skip optional paths not present
@@ -1614,44 +1697,77 @@ async function createServer() {
     return (crc ^ 0xffffffff) >>> 0;
   }
 
-  async function collectBundleFiles(
-    relPath: string,
-    out: Array<{ name: string; data: Buffer; mode: number }>
-  ): Promise<void> {
-    const absPath = path.join(__dirname, relPath);
-    const stat = await fs.lstat(absPath);
-    if (stat.isSymbolicLink()) return;
-    const base = path.basename(relPath);
+  const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+  const SENSITIVE_ARCHIVE_EXTENSIONS = ['.log', '.pem', '.key', '.p12', '.pfx', '.kdbx', '.sqlite', '.sqlite3', '.db', '.zip', '.tar.gz'];
+
+  function isExcludedBundleName(base: string): boolean {
+    const lower = base.toLowerCase();
     if (
       base === 'node_modules' ||
       base === 'release' ||
       base === 'dev-dist' ||
       base === '.git' ||
       base === '.env' ||
-      base.startsWith('.env.') && base !== '.env.example' ||
-      base.endsWith('.log')
+      (base.startsWith('.env.') && base !== '.env.example') ||
+      base === '.npmrc' ||
+      base === '.pypirc' ||
+      base === '.DS_Store' ||
+      base.startsWith('id_rsa') ||
+      base.startsWith('id_ed25519')
     ) {
+      return true;
+    }
+    return SENSITIVE_ARCHIVE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+  }
+
+  async function collectBundleFiles(
+    relPath: string,
+    out: Array<{ name: string; data: Buffer; mode: number; mtime: Date }>,
+    budget: { totalBytes: number }
+  ): Promise<void> {
+    const absPath = path.join(ROOT_DIR, relPath);
+    const stat = await fs.lstat(absPath);
+    if (stat.isSymbolicLink()) return;
+    const base = path.basename(relPath);
+    if (isExcludedBundleName(base)) {
       return;
     }
     if (stat.isDirectory()) {
       const entries = await fs.readdir(absPath);
       entries.sort();
       for (const entry of entries) {
-        await collectBundleFiles(path.posix.join(relPath.replace(/\\/g, '/'), entry), out);
+        await collectBundleFiles(path.posix.join(relPath.replace(/\\/g, '/'), entry), out, budget);
       }
       return;
     }
     if (stat.isFile()) {
+      if (budget.totalBytes + stat.size > MAX_BUNDLE_BYTES) {
+        throw new Error('Archive exceeds maximum bundle size limit.');
+      }
       const data = await fs.readFile(absPath);
+      budget.totalBytes += data.length;
       out.push({
         name: relPath.replace(/\\/g, '/'),
         data,
         mode: stat.mode,
+        mtime: stat.mtime,
       });
     }
   }
 
-  function buildZipArchive(files: Array<{ name: string; data: Buffer; mode: number }>): Buffer {
+  function toDosDateTime(date: Date): { time: number; dosDate: number } {
+    const year = Math.max(1980, Math.min(2107, date.getFullYear()));
+    const month = date.getMonth() + 1;
+    const day = date.getDate();
+    const hours = date.getHours();
+    const minutes = date.getMinutes();
+    const seconds = Math.floor(date.getSeconds() / 2);
+    const time = ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f);
+    const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f);
+    return { time, dosDate };
+  }
+
+  function buildZipArchive(files: Array<{ name: string; data: Buffer; mode: number; mtime: Date }>): Buffer {
     const localChunks: Buffer[] = [];
     const centralChunks: Buffer[] = [];
     let offset = 0;
@@ -1662,14 +1778,15 @@ async function createServer() {
       const crc = crc32(file.data);
       const isExecutable = (file.mode & 0o111) !== 0 || file.name.endsWith('.sh');
       const externalAttrs = ((isExecutable ? 0o100755 : 0o100644) << 16) >>> 0;
+      const { time, dosDate } = toDosDateTime(file.mtime);
 
       const localHeader = Buffer.alloc(30);
       localHeader.writeUInt32LE(0x04034b50, 0);
       localHeader.writeUInt16LE(20, 4);
       localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
       localHeader.writeUInt16LE(8, 8); // deflate
-      localHeader.writeUInt16LE(0, 10);
-      localHeader.writeUInt16LE(0, 12);
+      localHeader.writeUInt16LE(time, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
       localHeader.writeUInt32LE(crc, 14);
       localHeader.writeUInt32LE(compressed.length, 18);
       localHeader.writeUInt32LE(file.data.length, 22);
@@ -1684,8 +1801,8 @@ async function createServer() {
       centralHeader.writeUInt16LE(20, 6);
       centralHeader.writeUInt16LE(0x0800, 8);
       centralHeader.writeUInt16LE(8, 10);
-      centralHeader.writeUInt16LE(0, 12);
-      centralHeader.writeUInt16LE(0, 14);
+      centralHeader.writeUInt16LE(time, 12);
+      centralHeader.writeUInt16LE(dosDate, 14);
       centralHeader.writeUInt32LE(crc, 16);
       centralHeader.writeUInt32LE(compressed.length, 20);
       centralHeader.writeUInt32LE(file.data.length, 24);
@@ -1716,15 +1833,36 @@ async function createServer() {
   }
 
   app.get('/api/download/linux-bundle.tar.gz', async (req: Request, res: Response) => {
+    if (!checkDownloadRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many archive download requests. Please wait a minute.' });
+      return;
+    }
+    if (activeDownloadCount >= 2) {
+      res.status(429).json({ error: 'Archive packaging busy. Please retry shortly.' });
+      return;
+    }
+    activeDownloadCount += 1;
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+      }
+    };
+
     const items = await resolveBundleItems();
     if (items.length === 0) {
+      releaseSlot();
       res.status(404).json({ error: 'Bundle files not found.' });
       return;
     }
 
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Disposition', 'attachment; filename="fyxor-netmap-linux.tar.gz"');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
 
     const tarProc = spawn(
       'tar',
@@ -1738,17 +1876,37 @@ async function createServer() {
         '--exclude=.env.production',
         '--exclude=.env.development',
         '--exclude=.env.test',
+        '--exclude=.npmrc',
+        '--exclude=.pypirc',
+        '--exclude=.DS_Store',
+        '--exclude=id_rsa*',
+        '--exclude=id_ed25519*',
         '--exclude=*.log',
+        '--exclude=*.pem',
+        '--exclude=*.key',
+        '--exclude=*.p12',
+        '--exclude=*.pfx',
+        '--exclude=*.kdbx',
+        '--exclude=*.sqlite*',
+        '--exclude=*.db',
+        '--exclude=*.zip',
+        '--exclude=*.tar.gz',
         '-czf',
         '-',
         ...items,
       ],
-      { cwd: __dirname }
+      { cwd: ROOT_DIR, stdio: ['ignore', 'pipe', 'ignore'] }
     );
+
+    const tarKillTimer = setTimeout(() => {
+      tarProc.kill();
+    }, 30_000);
 
     tarProc.stdout.pipe(res);
 
     tarProc.on('error', () => {
+      clearTimeout(tarKillTimer);
+      releaseSlot();
       if (!res.headersSent) {
         res.status(500).json({ error: 'Unable to package Linux installer archive.' });
       } else {
@@ -1756,14 +1914,31 @@ async function createServer() {
       }
     });
 
+    tarProc.on('close', () => {
+      clearTimeout(tarKillTimer);
+      releaseSlot();
+    });
+
     req.on('close', () => {
+      clearTimeout(tarKillTimer);
+      releaseSlot();
       if (!res.writableEnded) {
         tarProc.kill();
       }
     });
   });
 
-  app.get('/api/download/fyxor-netmap.zip', async (_req: Request, res: Response) => {
+  app.get('/api/download/fyxor-netmap.zip', async (req: Request, res: Response) => {
+    if (!checkDownloadRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many archive download requests. Please wait a minute.' });
+      return;
+    }
+    if (activeDownloadCount >= 2) {
+      res.status(429).json({ error: 'Archive packaging busy. Please retry shortly.' });
+      return;
+    }
+    activeDownloadCount += 1;
     try {
       const items = await resolveBundleItems();
       if (items.length === 0) {
@@ -1771,20 +1946,25 @@ async function createServer() {
         return;
       }
 
-      const files: Array<{ name: string; data: Buffer; mode: number }> = [];
+      const files: Array<{ name: string; data: Buffer; mode: number; mtime: Date }> = [];
+      const budget = { totalBytes: 0 };
       for (const item of items) {
-        await collectBundleFiles(item, files);
+        await collectBundleFiles(item, files, budget);
       }
 
       const zipBuf = buildZipArchive(files);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="fyxor-netmap-latest.zip"');
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.send(zipBuf);
     } catch {
       if (!res.headersSent) {
         res.status(500).json({ error: 'Unable to package application ZIP archive.' });
       }
+    } finally {
+      activeDownloadCount = Math.max(0, activeDownloadCount - 1);
     }
   });
 
@@ -1806,6 +1986,11 @@ async function createServer() {
       return;
     }
 
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
+
     if (activeHeavyScanCount >= 1) {
       res.status(429).json({ error: 'A local network scan is already running. Please wait for it to finish.' });
       return;
@@ -1815,9 +2000,9 @@ async function createServer() {
     activeHeavyScanCount += 1;
 
     try {
-      const cidr = typeof req.body?.cidr === 'string' ? req.body.cidr.trim() : '';
+      const cidr = typeof req.body.cidr === 'string' ? req.body.cidr.trim() : '';
       const defaultPorts = [22, 53, 80, 139, 443, 445, 3389, 5432, 8080, 9100];
-      const ports = parsePortSpec(req.body?.portRange ?? req.body?.ports, defaultPorts, 65535);
+      const ports = parsePortSpec(req.body.portRange ?? req.body.ports, defaultPorts, 65535);
 
       const scan = await scanLocalSubnet(cidr, ports);
       res.json(scan);
@@ -1830,9 +2015,13 @@ async function createServer() {
   });
 
   app.post('/api/probe/dns', async (req: Request, res: Response) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
     try {
       const allowLocal = isLocalScanPermitted(req);
-      const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+      const target = typeof req.body.target === 'string' ? req.body.target.trim() : '';
       const resolved = await resolveTarget(target, allowLocal);
 
       const records: {
@@ -1885,12 +2074,16 @@ async function createServer() {
   });
 
   app.post('/api/probe/host', async (req: Request, res: Response) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
     let acquiredHeavySlot = false;
     try {
       const allowLocal = isLocalScanPermitted(req);
-      const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
+      const target = typeof req.body.target === 'string' ? req.body.target.trim() : '';
       const maxPorts = allowLocal ? 65535 : 2048;
-      const ports = parsePortSpec(req.body?.portRange ?? req.body?.ports, [22, 53, 80, 443, 8080, 8443], maxPorts);
+      const ports = parsePortSpec(req.body.portRange ?? req.body.ports, [22, 53, 80, 443, 8080, 8443], maxPorts);
 
       if (ports.length === 0) {
         res.status(400).json({ error: 'At least one valid port (1–65535) is required.' });
@@ -1950,6 +2143,18 @@ async function createServer() {
         try {
           const mod = isHttps ? await import('node:https') : await import('node:http');
           const httpMeta = await new Promise<{ status?: number; server?: string }>((resolveHttp) => {
+            let settled = false;
+            let reqHeadRef: http.ClientRequest | null = null;
+            const settle = (out: { status?: number; server?: string }) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(deadline);
+              resolveHttp(out);
+            };
+            const deadline = setTimeout(() => {
+              reqHeadRef?.destroy();
+              settle({});
+            }, 2500);
             const reqHead = mod.request(
               {
                 host: resolved.ip,
@@ -1961,24 +2166,26 @@ async function createServer() {
                 rejectUnauthorized: false,
                 headers: {
                   Host: resolved.hostname,
+                  Connection: 'close',
                 },
               },
               (resp) => {
                 const srv = resp.headers['server'];
-                resolveHttp({
+                resp.resume();
+                settle({
                   status: resp.statusCode,
                   server: typeof srv === 'string' ? srv.slice(0, 128) : undefined,
                 });
-                resp.resume();
               }
             );
+            reqHeadRef = reqHead;
             reqHead.on('timeout', () => {
               reqHead.destroy();
-              resolveHttp({});
+              settle({});
             });
             reqHead.on('error', () => {
               reqHead.destroy();
-              resolveHttp({});
+              settle({});
             });
             reqHead.end();
           });
@@ -2022,12 +2229,16 @@ async function createServer() {
       res.status(429).json({ error: 'Monitor polling rate limit reached. Increase poll interval.' });
       return;
     }
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
     if (activeMonitorSweepCount >= 2) {
       res.status(429).json({ error: 'Monitor sweep already in progress.' });
       return;
     }
 
-    const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : null;
+    const rawTargets = Array.isArray(req.body.targets) ? req.body.targets : null;
     if (!rawTargets || rawTargets.length === 0) {
       res.status(400).json({ error: 'Provide a non-empty targets array to monitor.' });
       return;
@@ -2292,7 +2503,10 @@ export class ErrorOverlay extends BaseHTMLElement {}
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.get('/server.mjs', (_req: Request, res: Response) => {
+      res.status(404).end();
+    });
     app.use(
       express.static(distDir, {
         setHeaders: (res, filePath) => {

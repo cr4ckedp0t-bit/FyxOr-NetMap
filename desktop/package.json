@@ -1,6 +1,6 @@
 {
   "name": "fyxor-netmap-desktop",
-  "version": "1.0.0",
+  "version": "2.3.0",
   "private": true,
   "description": "Linux Desktop wrapper for FyxOr NetMap",
   "main": "main.cjs",
@@ -31,7 +31,12 @@
     }
   },
   "devDependencies": {
-    "electron": "^35.0.0",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.1"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8",
+    "tar": "^8.0.2"
   }
 }

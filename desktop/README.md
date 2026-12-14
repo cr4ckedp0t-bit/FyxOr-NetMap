@@ -7,18 +7,18 @@ You can run **FyxOr NetMap** on Linux in two ways:
 2. Click **Install Desktop App** in the workspace toolbar (or the install icon in the browser address bar).
 3. It creates a native Linux desktop window and launcher icon with offline caching.
 
-## Option 2: Package as a Native `.AppImage` or `.deb` (Electron)
-On a Linux workstation with Node.js 22+:
+## Option 2: Native Desktop Window or `.AppImage` / `.deb` (Electron)
+On a Linux workstation with Node.js 18+ (22+ recommended):
 
 ```bash
-# 1. Build the frontend bundle from the project root
+# 1. Build the frontend & compiled server bundle from the project root
 npm install
 npm run build
 
-# 2. Install Electron packager in desktop/ and launch or build
+# 2. Install Electron in desktop/ and launch or package
 cd desktop
 npm install
-npm start            # Run immediately as a Linux desktop window
+npx electron --no-sandbox .
 npm run build:appimage
 npm run build:deb
 ```

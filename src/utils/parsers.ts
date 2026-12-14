@@ -333,6 +333,9 @@ export function parseNetworkInput(raw: string): ParsedImportResult {
 }
 
 function parseNmapXml(xmlText: string): ParsedImportResult {
+  if (/<!ENTITY\b/i.test(xmlText)) {
+    throw new Error('XML entity declarations are not permitted in imported scan files.');
+  }
   const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
   if (doc.querySelector('parsererror')) {
     throw new Error('Malformed Nmap XML document.');
@@ -728,7 +731,12 @@ export function exportTopologyAsSvg(map: TopologyMap, isDark: boolean): string {
 
 export function exportTopologyAsMarkdown(map: TopologyMap): string {
   const escMdCell = (val: string) =>
-    val.replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    val
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\|/g, '\\|')
+      .replace(/`/g, '\\`')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
   const lines = [
     `# ${escMdCell(map.name)}`,
     '',

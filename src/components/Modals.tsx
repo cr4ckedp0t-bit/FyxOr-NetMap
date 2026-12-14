@@ -23,10 +23,19 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const sanitizeField = (val: string, maxLen: number) =>
+      val.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+
+    const cleanIp = sanitizeField(ip, 64);
+    const cleanHost = sanitizeField(hostname, 128) || cleanIp;
+    const cleanSubnet = sanitizeField(subnet, 64) || deriveSubnetFromIp(cleanIp);
+    if (!cleanHost || !cleanIp) return;
+
     const services = portsRaw
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
+      .slice(0, 64)
       .map((entry) => {
         const [portStr, svcName] = entry.split('/');
         const port = Number(portStr);
@@ -34,7 +43,7 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
         return {
           port,
           protocol: 'tcp' as const,
-          service: svcName?.trim() || 'tcp',
+          service: sanitizeField(svcName ?? '', 40) || 'tcp',
           state: 'open' as const,
         };
       })
@@ -43,9 +52,9 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
     const parent = existingNodes.find((n) => n.id === parentId);
     const node: NetworkNode = {
       id: `host-${Date.now()}`,
-      hostname: hostname.trim() || ip.trim(),
-      ip: ip.trim(),
-      subnet: subnet.trim() || deriveSubnetFromIp(ip.trim()),
+      hostname: cleanHost,
+      ip: cleanIp,
+      subnet: cleanSubnet,
       role,
       os,
       status,
@@ -286,7 +295,7 @@ export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportMo
   };
 
   const linuxInstallCmd =
-    'mkdir -p ~/fyxor-netmap && tar -xzf ~/Downloads/fyxor-netmap-linux.tar.gz -C ~/fyxor-netmap && cd ~/fyxor-netmap && ./install-linux.sh';
+    'mkdir -p ~/fyxor-netmap && tar -xzf "$(ls -t ~/Downloads/fyxor-netmap-linux*.tar.gz | head -n1)" -C ~/fyxor-netmap && cd ~/fyxor-netmap && ./install-linux.sh';
   const desktopEntryContent = `[Desktop Entry]
 Type=Application
 Name=FyxOr NetMap
@@ -407,11 +416,11 @@ StartupWMClass=FyxOr NetMap
 
           <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 space-y-2.5">
             <div className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-              Download Updated App Package (3D Walk + LAN Scanner)
+              Download Updated App Package (v2.3.0 — Monitoring + 3D Walk + LAN Scanner)
             </div>
 
             <a
-              href="/api/download/fyxor-netmap.zip"
+              href="/api/download/fyxor-netmap.zip?v=2.3.0"
               download="fyxor-netmap-latest.zip"
               className="w-full h-10 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 flex items-center justify-between text-xs font-medium"
             >
@@ -420,7 +429,7 @@ StartupWMClass=FyxOr NetMap
             </a>
 
             <a
-              href="/api/download/linux-bundle.tar.gz"
+              href="/api/download/linux-bundle.tar.gz?v=2.3.0"
               download="fyxor-netmap-linux.tar.gz"
               className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 text-slate-800 dark:text-zinc-200 flex items-center justify-between text-xs font-medium"
             >

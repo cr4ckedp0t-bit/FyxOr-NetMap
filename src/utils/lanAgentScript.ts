@@ -670,16 +670,20 @@ function probeLanPort(ip, port, timeoutMs = 260) {
     const started = process.hrtime.bigint();
     let settled = false;
     let banner = '';
+    let bannerTimer = null;
     const socket = net.createConnection({ host: ip, port, timeout: timeoutMs });
     const finish = (open, alive) => {
       if (settled) return;
       settled = true;
+      if (bannerTimer) clearTimeout(bannerTimer);
       const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
       const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
       socket.destroy();
       resolve({ port, open, alive, latencyMs: alive ? rounded : null, banner: banner ? banner.slice(0, 96) : undefined });
     };
-    socket.on('connect', () => setTimeout(() => finish(true, true), 50));
+    socket.on('connect', () => {
+      bannerTimer = setTimeout(() => finish(true, true), 50);
+    });
     socket.on('data', (chunk) => {
       banner += chunk.toString('utf8').replace(/[\\r\\n]+/g, ' ').trim();
       finish(true, true);
@@ -710,16 +714,26 @@ function probeMonitorPort(ip, port, timeoutMs = 600) {
 
 function probeMonitorHttp(ip, hostname, port, useHttps, timeoutMs = 1500) {
   const checkMode = useHttps ? 'https' : 'http';
+  if (/[\\r\\n\\s\\x00-\\x1f]/.test(String(hostname || ''))) {
+    return Promise.resolve({ port, open: false, alive: false, latencyMs: null, checkMode, httpStatus: null, error: 'Invalid hostname header.' });
+  }
   return new Promise((resolve) => {
     const started = process.hrtime.bigint();
     let settled = false;
+    const budgetMs = Math.max(timeoutMs, 1500);
+    let reqRef = null;
     const finish = (open, alive, httpStatus, error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadlineTimer);
       const elapsedMs = Number(process.hrtime.bigint() - started) / 1_000_000;
       const rounded = Math.max(0.1, Math.round(elapsedMs * 10) / 10);
       resolve({ port, open, alive, latencyMs: alive ? rounded : null, checkMode, httpStatus, error });
     };
+    const deadlineTimer = setTimeout(() => {
+      if (reqRef) reqRef.destroy();
+      finish(false, false, null, 'HTTP request timed out');
+    }, budgetMs + 400);
     const transport = useHttps ? https : http;
     const req = transport.request(
       {
@@ -727,7 +741,7 @@ function probeMonitorHttp(ip, hostname, port, useHttps, timeoutMs = 1500) {
         port,
         path: '/',
         method: 'HEAD',
-        timeout: Math.max(timeoutMs, 1500),
+        timeout: budgetMs,
         servername: useHttps && !net.isIP(hostname) ? hostname : undefined,
         rejectUnauthorized: false,
         headers: { Host: hostname, Connection: 'close' },
@@ -738,6 +752,7 @@ function probeMonitorHttp(ip, hostname, port, useHttps, timeoutMs = 1500) {
         finish(true, true, code, code !== null && code >= 400 ? \`HTTP \${code}\` : undefined);
       }
     );
+    reqRef = req;
     req.on('timeout', () => {
       req.destroy();
       finish(false, false, null, 'HTTP request timed out');
@@ -1177,18 +1192,22 @@ function sendJson(res, status, data, origin) {
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
+    let totalBytes = 0;
     const timer = setTimeout(() => {
       req.destroy();
       reject(new Error('Request body timed out'));
     }, 10000);
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 65536) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      totalBytes += buf.length;
+      if (totalBytes > 65536) {
         clearTimeout(timer);
         req.destroy();
         reject(new Error('Request body too large'));
+        return;
       }
+      chunks.push(buf);
     });
     req.on('error', (err) => {
       clearTimeout(timer);
@@ -1197,7 +1216,13 @@ function readJsonBody(req) {
     req.on('end', () => {
       clearTimeout(timer);
       try {
-        resolve(raw ? JSON.parse(raw) : {});
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const parsed = raw ? JSON.parse(raw) : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('Request body must be a JSON object'));
+          return;
+        }
+        resolve(parsed);
       } catch {
         reject(new Error('Invalid JSON payload'));
       }
@@ -1207,6 +1232,7 @@ function readJsonBody(req) {
 
 const HOSTNAME_REGEX = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
 let activeAgentScan = false;
+let activeAgentMonitorSweeps = 0;
 let requestTimestamps = [];
 
 function checkRateLimit(maxPerMin = 60) {
@@ -1249,8 +1275,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  let pathname = '/';
   try {
-    if (req.method === 'GET' && req.url === '/health') {
+    pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  } catch {
+    sendJson(res, 400, { error: 'Invalid request URL.' }, origin);
+    return;
+  }
+
+  try {
+    if (req.method === 'GET' && pathname === '/health') {
       sendJson(
         res,
         200,
@@ -1265,8 +1299,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && (req.url === '/scan' || req.url === '/probe-host' || req.url === '/monitor-check')) {
-      if (!checkRateLimit(req.url === '/monitor-check' ? 60 : 25)) {
+    if (req.method === 'POST' && (pathname === '/scan' || pathname === '/probe-host' || pathname === '/monitor-check')) {
+      if (!checkRateLimit(pathname === '/monitor-check' ? 60 : 25)) {
         sendJson(res, 429, { error: 'Too many requests. Please wait a moment.' }, origin);
         return;
       }
@@ -1277,7 +1311,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (req.method === 'POST' && req.url === '/scan') {
+    if (req.method === 'POST' && pathname === '/scan') {
       if (activeAgentScan) {
         sendJson(res, 429, { error: 'A local subnet scan is already running. Please wait.' }, origin);
         return;
@@ -1295,7 +1329,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && req.url === '/probe-host') {
+    if (req.method === 'POST' && pathname === '/probe-host') {
       res.setTimeout(0);
       const body = await readJsonBody(req);
       const target = typeof body.target === 'string' ? body.target.trim().toLowerCase() : '';
@@ -1358,7 +1392,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && req.url === '/monitor-check') {
+    if (req.method === 'POST' && pathname === '/monitor-check') {
+      if (activeAgentMonitorSweeps >= 2) {
+        sendJson(res, 429, { error: 'Monitor sweep already in progress.' }, origin);
+        return;
+      }
       const startedAt = Date.now();
       const body = await readJsonBody(req);
       const rawTargets = Array.isArray(body.targets) ? body.targets : null;
@@ -1366,61 +1404,67 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Provide a non-empty targets array.' }, origin);
         return;
       }
-      const targets = rawTargets.slice(0, 64);
-      const results = new Array(targets.length);
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(12, targets.length) }, async () => {
-        while (cursor < targets.length) {
-          const idx = cursor;
-          cursor += 1;
-          const item = targets[idx] || {};
-          const id = typeof item.id === 'string' ? item.id.trim().slice(0, 96) : \`t-\${idx}\`;
-          const host = typeof item.host === 'string' ? item.host.trim().toLowerCase().slice(0, 253) : '';
-          const thresholdRaw = Number(item.degradedThresholdMs);
-          const thresholdMs = Number.isFinite(thresholdRaw) && thresholdRaw >= 5 && thresholdRaw <= 10000 ? thresholdRaw : 50;
-          const ports = parsePortSpec(item.ports, [22, 53, 80, 443, 8080], 8);
-          const allowedPortSet = new Set(ports);
-          const httpsSet = new Set(Array.isArray(item.httpsPorts) ? item.httpsPorts.filter((p) => Number.isInteger(p) && allowedPortSet.has(p)) : []);
-          const httpSet = new Set(Array.isArray(item.httpPorts) ? item.httpPorts.filter((p) => Number.isInteger(p) && allowedPortSet.has(p) && !httpsSet.has(p)) : []);
-          if (!host || host.includes('%')) {
-            results[idx] = { id, host, resolvedIp: null, reachable: false, status: 'unknown', latencyMs: null, openPorts: [], closedPorts: [], skippedReason: 'invalid_target', error: 'Invalid host.' };
-            continue;
-          }
-          try {
-            let ip = host;
-            if (net.isIP(host)) {
-              if (net.isIPv6(host) || isMetadataOrUnsafeIp(host)) throw new Error('Target IP is reserved or unsafe.');
-            } else {
-              if (!HOSTNAME_REGEX.test(host)) throw new Error('Invalid hostname.');
-              const addrs = await dns.lookup(host, { all: true, verbatim: true });
-              const v4 = addrs && addrs.find((a) => net.isIPv4(a.address) && !isMetadataOrUnsafeIp(a.address));
-              if (!v4) throw new Error('Hostname could not be resolved.');
-              ip = v4.address;
+      activeAgentMonitorSweeps += 1;
+      try {
+        const targets = rawTargets.slice(0, 64);
+        const results = new Array(targets.length);
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(12, targets.length) }, async () => {
+          while (cursor < targets.length) {
+            const idx = cursor;
+            cursor += 1;
+            const rawItem = targets[idx];
+            const item = rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem) ? rawItem : {};
+            const id = typeof item.id === 'string' ? item.id.trim().slice(0, 96) : \`t-\${idx}\`;
+            const host = typeof item.host === 'string' ? item.host.trim().toLowerCase().slice(0, 253) : '';
+            const thresholdRaw = Number(item.degradedThresholdMs);
+            const thresholdMs = Number.isFinite(thresholdRaw) && thresholdRaw >= 5 && thresholdRaw <= 10000 ? thresholdRaw : 50;
+            const ports = parsePortSpec(item.ports, [22, 53, 80, 443, 8080], 8);
+            const allowedPortSet = new Set(ports);
+            const httpsSet = new Set(Array.isArray(item.httpsPorts) ? item.httpsPorts.filter((p) => Number.isInteger(p) && allowedPortSet.has(p)) : []);
+            const httpSet = new Set(Array.isArray(item.httpPorts) ? item.httpPorts.filter((p) => Number.isInteger(p) && allowedPortSet.has(p) && !httpsSet.has(p)) : []);
+            if (!host || host.includes('%')) {
+              results[idx] = { id, host, resolvedIp: null, reachable: false, status: 'unknown', latencyMs: null, openPorts: [], closedPorts: [], skippedReason: 'invalid_target', error: 'Invalid host.' };
+              continue;
             }
-            const checks = await Promise.all(
-              ports.map(async (p) => {
-                if (httpsSet.has(p)) return probeMonitorHttp(ip, host, p, true, 1400);
-                if (httpSet.has(p)) return probeMonitorHttp(ip, host, p, false, 1400);
-                const tcp = await probeMonitorPort(ip, p, 600);
-                return { ...tcp, checkMode: 'tcp', httpStatus: null, error: undefined };
-              })
-            );
-            const openPorts = checks.filter((c) => c.open).map((c) => c.port).sort((a, b) => a - b);
-            const closedPorts = checks.filter((c) => !c.open).map((c) => c.port).sort((a, b) => a - b);
-            const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
-            const reachable = alive.length > 0;
-            const latencyMs = reachable ? Math.round(Math.min(...alive.map((c) => c.latencyMs)) * 10) / 10 : null;
-            const hasHttpFailure = checks.some((c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400);
-            const status = !reachable ? 'down' : hasHttpFailure || (latencyMs !== null && latencyMs > thresholdMs) ? 'degraded' : 'up';
-            const portResults = checks.map((c) => ({ port: c.port, open: c.open, latencyMs: c.open ? c.latencyMs : null, checkMode: c.checkMode, httpStatus: c.httpStatus, error: c.error }));
-            results[idx] = { id, host, resolvedIp: ip, reachable, status, latencyMs, openPorts, closedPorts, portResults };
-          } catch (err) {
-            results[idx] = { id, host, resolvedIp: null, reachable: false, status: 'down', latencyMs: null, openPorts: [], closedPorts: [], skippedReason: 'invalid_target', error: err instanceof Error ? err.message : 'Check failed' };
+            try {
+              let ip = host;
+              if (net.isIP(host)) {
+                if (net.isIPv6(host) || isMetadataOrUnsafeIp(host)) throw new Error('Target IP is reserved or unsafe.');
+              } else {
+                if (!HOSTNAME_REGEX.test(host)) throw new Error('Invalid hostname.');
+                const addrs = await dns.lookup(host, { all: true, verbatim: true });
+                const v4 = addrs && addrs.find((a) => net.isIPv4(a.address) && !isMetadataOrUnsafeIp(a.address));
+                if (!v4) throw new Error('Hostname could not be resolved.');
+                ip = v4.address;
+              }
+              const checks = await Promise.all(
+                ports.map(async (p) => {
+                  if (httpsSet.has(p)) return probeMonitorHttp(ip, host, p, true, 1400);
+                  if (httpSet.has(p)) return probeMonitorHttp(ip, host, p, false, 1400);
+                  const tcp = await probeMonitorPort(ip, p, 600);
+                  return { ...tcp, checkMode: 'tcp', httpStatus: null, error: undefined };
+                })
+              );
+              const openPorts = checks.filter((c) => c.open).map((c) => c.port).sort((a, b) => a - b);
+              const closedPorts = checks.filter((c) => !c.open).map((c) => c.port).sort((a, b) => a - b);
+              const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
+              const reachable = alive.length > 0;
+              const latencyMs = reachable ? Math.round(Math.min(...alive.map((c) => c.latencyMs)) * 10) / 10 : null;
+              const hasHttpFailure = checks.some((c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400);
+              const status = !reachable ? 'down' : hasHttpFailure || (latencyMs !== null && latencyMs > thresholdMs) ? 'degraded' : 'up';
+              const portResults = checks.map((c) => ({ port: c.port, open: c.open, latencyMs: c.open ? c.latencyMs : null, checkMode: c.checkMode, httpStatus: c.httpStatus, error: c.error }));
+              results[idx] = { id, host, resolvedIp: ip, reachable, status, latencyMs, openPorts, closedPorts, portResults };
+            } catch (err) {
+              results[idx] = { id, host, resolvedIp: null, reachable: false, status: 'down', latencyMs: null, openPorts: [], closedPorts: [], skippedReason: 'invalid_target', error: err instanceof Error ? err.message : 'Check failed' };
+            }
           }
-        }
-      });
-      await Promise.all(workers);
-      sendJson(res, 200, { checkedAt: new Date().toISOString(), localLanScan: true, durationMs: Date.now() - startedAt, source: 'agent', results }, origin);
+        });
+        await Promise.all(workers);
+        sendJson(res, 200, { checkedAt: new Date().toISOString(), localLanScan: true, durationMs: Date.now() - startedAt, source: 'agent', results }, origin);
+      } finally {
+        activeAgentMonitorSweeps = Math.max(0, activeAgentMonitorSweeps - 1);
+      }
       return;
     }
 

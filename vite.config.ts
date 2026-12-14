@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {build as esbuildBuild} from 'esbuild';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -98,11 +99,12 @@ export default defineConfig(() => {
       }),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // in production builds. Also compiles server.ts -> dist/server.mjs for
+      // universal Node 18+/Electron startup without TypeScript stripping.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
-        closeBundle(error?: Error): void {
+        async closeBundle(error?: Error): Promise<void> {
           if (error) {
             return;
           }
@@ -111,6 +113,17 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+          const serverTs = path.resolve(__dirname, 'server.ts');
+          if (fs.existsSync(distDir) && fs.existsSync(serverTs)) {
+            await esbuildBuild({
+              entryPoints: [serverTs],
+              outfile: path.resolve(distDir, 'server.mjs'),
+              bundle: false,
+              format: 'esm',
+              platform: 'node',
+              target: 'node20',
+            });
           }
         },
       },
