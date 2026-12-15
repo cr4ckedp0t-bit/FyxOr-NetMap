@@ -2166,17 +2166,47 @@ function probeMonitorHttp(
   });
 }
 
+async function loadTlsConfig(): Promise<https.ServerOptions | null> {
+  if (isCloudRuntime()) return null;
+  const certPath = process.env.FYXOR_HTTPS_CERT?.trim();
+  const keyPath = process.env.FYXOR_HTTPS_KEY?.trim();
+  const caPath = process.env.FYXOR_HTTPS_CA?.trim();
+
+  if (!certPath && !keyPath) return null;
+  if (!certPath || !keyPath) {
+    throw new Error('Both FYXOR_HTTPS_CERT and FYXOR_HTTPS_KEY must be set to enable HTTPS.');
+  }
+
+  const [cert, key, ca] = await Promise.all([
+    fs.readFile(path.resolve(certPath)),
+    fs.readFile(path.resolve(keyPath)),
+    caPath ? fs.readFile(path.resolve(caPath)) : Promise.resolve(undefined),
+  ]);
+
+  return {
+    cert,
+    key,
+    ...(ca ? { ca } : {}),
+    minVersion: 'TLSv1.2',
+  };
+}
+
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
-  const httpServer = http.createServer(app);
+  const tlsOptions = await loadTlsConfig();
+  const tlsEnabled = Boolean(tlsOptions);
+  const httpServer = tlsOptions ? https.createServer(tlsOptions, app) : http.createServer(app);
   app.use(express.json({ limit: '64kb' }));
 
   // Baseline browser & API security headers (without X-Frame-Options so preview iframe continues working)
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (tlsEnabled && req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    }
     next();
   });
 
@@ -2205,10 +2235,16 @@ async function createServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, version: '2.3.1', features: ['3d-walk', 'glb-export', 'monitoring', 'packets', 'ssdp-mdns-lan'] });
+    res.json({
+      ok: true,
+      version: '2.3.1',
+      https: tlsEnabled,
+      features: ['3d-walk', 'glb-export', 'monitoring', 'packets', 'ssdp-mdns-lan', 'https'],
+    });
   });
 
   app.get('/api/capabilities', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const permitted = isLocalScanPermitted(req);
     res.json({
       localLanScan: permitted,
@@ -2268,7 +2304,7 @@ async function createServer() {
   }
 
   const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
-  const SENSITIVE_ARCHIVE_EXTENSIONS = ['.log', '.pem', '.key', '.p12', '.pfx', '.kdbx', '.sqlite', '.sqlite3', '.db', '.zip', '.tar.gz'];
+  const SENSITIVE_ARCHIVE_EXTENSIONS = ['.log', '.pem', '.key', '.crt', '.cer', '.der', '.p12', '.pfx', '.kdbx', '.sqlite', '.sqlite3', '.db', '.zip', '.tar.gz'];
 
   function isExcludedBundleName(base: string): boolean {
     const lower = base.toLowerCase();
@@ -2277,6 +2313,9 @@ async function createServer() {
       base === 'release' ||
       base === 'dev-dist' ||
       base === '.git' ||
+      base === 'certs' ||
+      base === 'ssl' ||
+      base === 'tls' ||
       base === '.env' ||
       (base.startsWith('.env.') && base !== '.env.example') ||
       base === '.npmrc' ||
@@ -3103,8 +3142,45 @@ export class ErrorOverlay extends BaseHTMLElement {}
   });
 
   httpServer.listen(PORT, BIND_HOST, () => {
-    console.log(`FyxOr NetMap server listening on http://${BIND_HOST}:${PORT}`);
+    const proto = tlsEnabled ? 'https' : 'http';
+    console.log(`FyxOr NetMap server listening on ${proto}://${BIND_HOST}:${PORT}`);
   });
+
+  const redirectPortRaw = Number(process.env.FYXOR_HTTPS_REDIRECT_PORT);
+  if (
+    tlsEnabled &&
+    Number.isInteger(redirectPortRaw) &&
+    redirectPortRaw >= 1 &&
+    redirectPortRaw <= 65535 &&
+    redirectPortRaw !== PORT
+  ) {
+    const redirectServer = http.createServer((req, res) => {
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+      if (!hostHeader || !isValidHostHeaderSyntax(hostHeader)) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Invalid Host header');
+        return;
+      }
+      const hostname = hostHeader.startsWith('[')
+        ? hostHeader.slice(0, hostHeader.indexOf(']') + 1)
+        : hostHeader.split(':')[0];
+      const rawUrl = typeof req.url === 'string' && req.url.startsWith('/') && !req.url.startsWith('//')
+        ? req.url
+        : '/';
+      const portSuffix = PORT === 443 ? '' : `:${PORT}`;
+      res.writeHead(308, {
+        Location: `https://${hostname}${portSuffix}${rawUrl}`,
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+    });
+    redirectServer.listen(redirectPortRaw, BIND_HOST, () => {
+      console.log(`FyxOr NetMap HTTP->HTTPS redirect listening on http://${BIND_HOST}:${redirectPortRaw}`);
+    });
+  }
 }
 
-createServer();
+createServer().catch((err) => {
+  console.error('Failed to start FyxOr NetMap server:', err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

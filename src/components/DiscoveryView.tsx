@@ -48,6 +48,7 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
   const [lanScanning, setLanScanning] = useState(false);
   const [scanningElapsedSec, setScanningElapsedSec] = useState(0);
   const [lanError, setLanError] = useState<string | null>(null);
+  const [capabilitiesHint, setCapabilitiesHint] = useState<string | null>(null);
   const [lanScanInfo, setLanScanInfo] = useState<{
     scannedCount: number;
     durationMs: number;
@@ -69,12 +70,20 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
 
   const detectScannerBackend = useCallback(async () => {
     setBackendMode('checking');
+    let capFailure: string | null = null;
     try {
-      const capRes = await fetch('/api/capabilities');
+      const capController = new AbortController();
+      const capTimer = setTimeout(() => capController.abort(), 3000);
+      const capRes = await fetch('/api/capabilities', {
+        cache: 'no-store',
+        signal: capController.signal,
+      });
+      clearTimeout(capTimer);
       if (capRes.ok) {
         const cap = (await capRes.json()) as CapabilitiesResponse;
         if (cap.localLanScan) {
           setBackendMode('local_server');
+          setCapabilitiesHint(null);
           setInterfaces(cap.interfaces ?? []);
           setHostMachineName(cap.hostname ?? null);
           if (cap.interfaces?.length > 0) {
@@ -82,20 +91,27 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
           }
           return;
         }
+      } else {
+        capFailure = `Backend check returned HTTP ${capRes.status}.`;
       }
     } catch {
-      // Ignore capabilities failure and probe local companion agent
+      capFailure =
+        'Browser blocked or failed to reach /api/capabilities. If using self-signed HTTPS or Brave, unregister any stale Service Worker, lower Shields, or allow Local Network access for this site.';
     }
 
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1100);
-      const agentRes = await fetch(`${LOCAL_AGENT_URL}/health`, { signal: controller.signal });
+      const agentRes = await fetch(`${LOCAL_AGENT_URL}/health`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
       clearTimeout(timer);
       if (agentRes.ok) {
         const agent = (await agentRes.json()) as CapabilitiesResponse & { ok?: boolean };
         if (agent.ok) {
           setBackendMode('local_agent');
+          setCapabilitiesHint(null);
           setInterfaces(agent.interfaces ?? []);
           setHostMachineName(agent.hostname ?? null);
           if (agent.interfaces?.length > 0) {
@@ -108,6 +124,7 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
       // Local companion agent not running yet
     }
 
+    setCapabilitiesHint(capFailure);
     setBackendMode('cloud_only');
     setInterfaces([]);
     setHostMachineName(null);
@@ -115,14 +132,16 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
 
   useEffect(() => {
     detectScannerBackend();
+  }, [detectScannerBackend]);
+
+  useEffect(() => {
+    if (backendMode !== 'cloud_only') return;
     const onFocus = () => {
-      if (backendMode === 'cloud_only') {
-        detectScannerBackend();
-      }
+      detectScannerBackend();
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [detectScannerBackend, backendMode]);
+  }, [backendMode, detectScannerBackend]);
 
   useEffect(() => {
     if (!lanScanning) {
@@ -504,7 +523,8 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
                   <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
                     {scannerReady
                       ? 'Ready to discover real machines on your local network via ARP cache, TCP ports, and reverse DNS.'
-                      : 'Hosted cloud servers cannot reach private 192.168.x.x / 10.x.x.x LANs directly. Start the lightweight Local Scanner Agent on your Linux machine below.'}
+                      : capabilitiesHint ??
+                        'Hosted cloud servers cannot reach private 192.168.x.x / 10.x.x.x LANs directly. Start the lightweight Local Scanner Agent on your Linux machine below.'}
                   </div>
                 </div>
 

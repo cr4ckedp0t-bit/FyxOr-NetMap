@@ -7,14 +7,23 @@ APPS_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
 PORT="${FYXOR_PORT:-34710}"
 WITH_ELECTRON=0
+WITH_HTTPS=0
+SERVER_MODE=0
+CERT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/fyxor-netmap/certs"
+CERT_FILE=""
+KEY_FILE=""
 
 for arg in "$@"; do
   case "$arg" in
     --electron) WITH_ELECTRON=1 ;;
+    --https) WITH_HTTPS=1 ;;
+    --server) SERVER_MODE=1 ;;
     -h|--help)
-      echo "Usage: ./install-linux.sh [--electron]"
+      echo "Usage: ./install-linux.sh [--electron] [--https] [--server]"
       echo "  Installs FyxOr NetMap locally with desktop menu launcher (~/.local/bin/fyxor-netmap)."
       echo "  --electron   Also installs native Electron wrapper dependencies in desktop/."
+      echo "  --https      Generates a local SAN TLS certificate and enables native HTTPS (TLS 1.2+)."
+      echo "  --server     Installs and starts a headless systemd background service (HOST=0.0.0.0)."
       exit 0
       ;;
   esac
@@ -125,9 +134,47 @@ if [ "${WITH_ELECTRON}" -eq 1 ]; then
   cd "${APP_DIR}"
 fi
 
+if [ "${WITH_HTTPS}" -eq 1 ]; then
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "Error: openssl is required for --https. Install it with: sudo apt-get install -y openssl" >&2
+    exit 1
+  fi
+  mkdir -p "${CERT_DIR}"
+  chmod 700 "${CERT_DIR}"
+  CERT_FILE="${CERT_DIR}/server.crt"
+  KEY_FILE="${CERT_DIR}/server.key"
+  if [ ! -f "${CERT_FILE}" ] || [ ! -f "${KEY_FILE}" ]; then
+    echo "==> Generating local ECDSA TLS certificate in ${CERT_DIR}..."
+    HOST_SHORT=$(hostname -s 2>/dev/null || hostname || echo "fyxor-netmap")
+    SAN_ENTRIES="DNS:localhost,DNS:${HOST_SHORT},DNS:${HOST_SHORT}.local,IP:127.0.0.1,IP:::1"
+    for ip in $(hostname -I 2>/dev/null || true); do
+      case "${ip}" in
+        *.*.*.*) SAN_ENTRIES="${SAN_ENTRIES},IP:${ip}" ;;
+      esac
+    done
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+      -sha256 -days 825 -nodes \
+      -keyout "${KEY_FILE}" -out "${CERT_FILE}" \
+      -subj "/CN=${HOST_SHORT}" \
+      -addext "subjectAltName=${SAN_ENTRIES}" \
+      -addext "keyUsage=digitalSignature,keyEncipherment" \
+      -addext "extendedKeyUsage=serverAuth" >/dev/null 2>&1
+    chmod 600 "${KEY_FILE}"
+    chmod 644 "${CERT_FILE}"
+    echo "    Certificate: ${CERT_FILE}"
+  else
+    echo "==> Reusing existing TLS certificate in ${CERT_DIR}"
+  fi
+fi
+
 mkdir -p "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}"
 
 cp "${APP_DIR}/public/pwa-512x512.png" "${ICON_DIR}/fyxor-netmap.png"
+
+SCHEME="http"
+if [ "${WITH_HTTPS}" -eq 1 ]; then
+  SCHEME="https"
+fi
 
 cat > "${BIN_DIR}/fyxor-netmap" <<EOF
 #!/usr/bin/env bash
@@ -135,7 +182,13 @@ set -euo pipefail
 
 APP_DIR="${APP_DIR}"
 PORT="\${FYXOR_PORT:-${PORT}}"
-URL="http://127.0.0.1:\${PORT}"
+CERT_FILE="\${FYXOR_HTTPS_CERT:-${CERT_FILE}}"
+KEY_FILE="\${FYXOR_HTTPS_KEY:-${KEY_FILE}}"
+SCHEME="${SCHEME}"
+if [ -n "\${CERT_FILE}" ] && [ -n "\${KEY_FILE}" ]; then
+  SCHEME="https"
+fi
+URL="\${SCHEME}://127.0.0.1:\${PORT}"
 
 STATE_DIR="\${XDG_STATE_HOME:-\$HOME/.local/state}/fyxor-netmap"
 mkdir -p "\${STATE_DIR}"
@@ -170,7 +223,11 @@ if [ -x "\${ELECTRON_BIN}" ] && [ -x "\${ELECTRON_DIST_BIN}" ]; then
 fi
 
 is_healthy() {
-  node -e "fetch('\${URL}/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1
+  if [ "\${SCHEME}" = "https" ] && [ -f "\${CERT_FILE}" ]; then
+    node -e "const https=require('node:https'),fs=require('node:fs');const req=https.get({host:'127.0.0.1',port:Number('\${PORT}'),path:'/api/health',ca:fs.readFileSync('\${CERT_FILE}'),timeout:1000},r=>process.exit(r.statusCode>=200&&r.statusCode<400?0:1));req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1);});" >/dev/null 2>&1
+  else
+    node -e "fetch('\${URL}/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1
+  fi
 }
 
 if ! is_healthy; then
@@ -178,7 +235,7 @@ if ! is_healthy; then
 
   cd "\${APP_DIR}"
   if [ -f "\${APP_DIR}/dist/server.mjs" ]; then
-    HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${APP_DIR}/dist/server.mjs" >"\${LOG_FILE}" 2>&1 &
+    HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" FYXOR_HTTPS_CERT="\${CERT_FILE}" FYXOR_HTTPS_KEY="\${KEY_FILE}" nohup node "\${APP_DIR}/dist/server.mjs" >"\${LOG_FILE}" 2>&1 &
   else
     NODE_MAJOR=\$(node -p "process.versions.node.split('.')[0]")
     NODE_MINOR=\$(node -p "process.versions.node.split('.')[1]")
@@ -189,14 +246,14 @@ if ! is_healthy; then
 
     if [ "\${NODE_MAJOR}" -ge 22 ] && { [ "\${NODE_MAJOR}" -gt 22 ] || [ "\${NODE_MINOR}" -ge 6 ]; }; then
       if [ -n "\${NODE_STRIP_FLAG}" ]; then
-        HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${NODE_STRIP_FLAG}" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+        HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" FYXOR_HTTPS_CERT="\${CERT_FILE}" FYXOR_HTTPS_KEY="\${KEY_FILE}" nohup node "\${NODE_STRIP_FLAG}" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
       else
-        HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup node "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+        HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" FYXOR_HTTPS_CERT="\${CERT_FILE}" FYXOR_HTTPS_KEY="\${KEY_FILE}" nohup node "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
       fi
     elif [ -x "\${APP_DIR}/node_modules/.bin/tsx" ]; then
-      HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup "\${APP_DIR}/node_modules/.bin/tsx" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+      HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" FYXOR_HTTPS_CERT="\${CERT_FILE}" FYXOR_HTTPS_KEY="\${KEY_FILE}" nohup "\${APP_DIR}/node_modules/.bin/tsx" "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
     else
-      HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" nohup npx --yes tsx "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
+      HOST=127.0.0.1 NODE_ENV=production PORT="\${PORT}" FYXOR_HTTPS_CERT="\${CERT_FILE}" FYXOR_HTTPS_KEY="\${KEY_FILE}" nohup npx --yes tsx "\${APP_DIR}/server.ts" >"\${LOG_FILE}" 2>&1 &
     fi
   fi
 
@@ -251,8 +308,57 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true
 fi
 
-echo ""
-echo "FyxOr NetMap v2.3.1 installed successfully!"
-echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
-echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
-echo "  - Tip: make sure ~/.local/bin is in your PATH."
+if [ "${SERVER_MODE}" -eq 1 ]; then
+  NODE_BIN=$(command -v node)
+  RUN_USER="${SUDO_USER:-$(id -un)}"
+  TLS_ENV_LINES=""
+  if [ "${WITH_HTTPS}" -eq 1 ]; then
+    TLS_ENV_LINES="Environment=FYXOR_HTTPS_CERT=${CERT_FILE}
+Environment=FYXOR_HTTPS_KEY=${KEY_FILE}"
+  fi
+
+  echo "==> Installing headless systemd service (fyxor-netmap.service)..."
+  sudo tee /etc/systemd/system/fyxor-netmap.service >/dev/null <<SVCEOF
+[Unit]
+Description=FyxOr NetMap Network Mapper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${RUN_USER}
+WorkingDirectory=${APP_DIR}
+Environment=NODE_ENV=production
+Environment=HOST=0.0.0.0
+Environment=PORT=${PORT}
+Environment=FYXOR_ALLOW_LOCAL_SCAN=true
+${TLS_ENV_LINES}
+ExecStart=${NODE_BIN} ${APP_DIR}/dist/server.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now fyxor-netmap
+  sudo systemctl restart fyxor-netmap
+  FIRST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+  echo ""
+  echo "FyxOr NetMap v2.3.1 headless server is running!"
+  echo "  - Open in any LAN browser: ${SCHEME}://${FIRST_IP:-<server-ip>}:${PORT}"
+  if [ "${WITH_HTTPS}" -eq 1 ]; then
+    echo "  - TLS certificate: ${CERT_FILE}"
+    echo "  - Tip: import server.crt into your browser/OS trust store to remove self-signed warnings."
+  fi
+else
+  echo ""
+  echo "FyxOr NetMap v2.3.1 installed successfully!"
+  echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
+  echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
+  if [ "${WITH_HTTPS}" -eq 1 ]; then
+    echo "  - HTTPS enabled with certificate: ${CERT_FILE}"
+  fi
+  echo "  - Tip: make sure ~/.local/bin is in your PATH."
+fi
