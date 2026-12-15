@@ -46,7 +46,82 @@ if [ "${WITH_ELECTRON}" -eq 1 ]; then
   echo "==> Installing Electron desktop wrapper in ${APP_DIR}/desktop..."
   cd "${APP_DIR}/desktop"
   rm -f package-lock.json
-  npm_config_engine_strict=false npm install --no-audit --no-fund
+
+  NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+  NODE_MINOR=$(node -p "process.versions.node.split('.')[1]")
+  if [ "${NODE_MAJOR}" -gt 22 ] || { [ "${NODE_MAJOR}" -eq 22 ] && [ "${NODE_MINOR}" -ge 12 ]; }; then
+    NODE_ENV=development npm_config_ignore_scripts=false npm_config_engine_strict=false npm install --include=dev --no-audit --no-fund
+  else
+    # Electron 45+ uses ESM @electron/get which requires Node >= 22.12 for postinstall;
+    # unpack package metadata without scripts, then fetch the official Linux binary directly.
+    NODE_ENV=development npm_config_engine_strict=false npm install --include=dev --ignore-scripts --no-audit --no-fund
+  fi
+
+  ELECTRON_DIR="${APP_DIR}/desktop/node_modules/electron"
+  if [ ! -x "${ELECTRON_DIR}/dist/electron" ] && [ -f "${ELECTRON_DIR}/package.json" ]; then
+    if [ "${NODE_MAJOR}" -gt 22 ] || { [ "${NODE_MAJOR}" -eq 22 ] && [ "${NODE_MINOR}" -ge 12 ]; }; then
+      echo "==> Downloading Electron runtime binary..."
+      node "${ELECTRON_DIR}/install.js" || true
+    fi
+  fi
+
+  if [ ! -x "${ELECTRON_DIR}/dist/electron" ] && [ -f "${ELECTRON_DIR}/package.json" ]; then
+    ELECTRON_VER=$(node -p "require('${ELECTRON_DIR}/package.json').version")
+    case "$(uname -m)" in
+      x86_64|amd64) ELECTRON_ARCH="x64" ;;
+      aarch64|arm64) ELECTRON_ARCH="arm64" ;;
+      armv7l) ELECTRON_ARCH="armv7l" ;;
+      *) ELECTRON_ARCH="" ;;
+    esac
+
+    if [ -n "${ELECTRON_VER}" ] && [ -n "${ELECTRON_ARCH}" ]; then
+      ZIP_NAME="electron-v${ELECTRON_VER}-linux-${ELECTRON_ARCH}.zip"
+      BASE_URL="https://github.com/electron/electron/releases/download/v${ELECTRON_VER}"
+      TMP_DIR=$(mktemp -d)
+      echo "==> Downloading Electron v${ELECTRON_VER} (${ELECTRON_ARCH}) for Node ${NODE_MAJOR}.${NODE_MINOR}..."
+      DL_OK=0
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "${BASE_URL}/${ZIP_NAME}" -o "${TMP_DIR}/${ZIP_NAME}" && \
+        curl -fsSL "${BASE_URL}/SHASUMS256.txt" -o "${TMP_DIR}/SHASUMS256.txt" && DL_OK=1 || DL_OK=0
+      elif command -v wget >/dev/null 2>&1; then
+        wget -qO "${TMP_DIR}/${ZIP_NAME}" "${BASE_URL}/${ZIP_NAME}" && \
+        wget -qO "${TMP_DIR}/SHASUMS256.txt" "${BASE_URL}/SHASUMS256.txt" && DL_OK=1 || DL_OK=0
+      fi
+
+      if [ "${DL_OK}" -eq 1 ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+          EXPECTED_SHA=$(grep " \*${ZIP_NAME}$" "${TMP_DIR}/SHASUMS256.txt" | awk '{print $1}' || true)
+          ACTUAL_SHA=$(sha256sum "${TMP_DIR}/${ZIP_NAME}" | awk '{print $1}')
+          if [ -z "${EXPECTED_SHA}" ] || [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then
+            echo "Warning: Electron SHA-256 verification failed; skipping binary extract." >&2
+            DL_OK=0
+          fi
+        fi
+      fi
+
+      if [ "${DL_OK}" -eq 1 ]; then
+        rm -rf "${ELECTRON_DIR}/dist"
+        mkdir -p "${ELECTRON_DIR}/dist"
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -q -o "${TMP_DIR}/${ZIP_NAME}" -d "${ELECTRON_DIR}/dist"
+        elif command -v bsdtar >/dev/null 2>&1; then
+          bsdtar -xf "${TMP_DIR}/${ZIP_NAME}" -C "${ELECTRON_DIR}/dist"
+        elif command -v python3 >/dev/null 2>&1; then
+          python3 -m zipfile -e "${TMP_DIR}/${ZIP_NAME}" "${ELECTRON_DIR}/dist"
+          chmod +x "${ELECTRON_DIR}/dist/electron" 2>/dev/null || true
+          chmod +x "${ELECTRON_DIR}/dist/chrome_crashpad_handler" 2>/dev/null || true
+        fi
+        if [ -x "${ELECTRON_DIR}/dist/electron" ]; then
+          printf 'electron' > "${ELECTRON_DIR}/path.txt"
+        fi
+      fi
+      rm -rf "${TMP_DIR}"
+    fi
+  fi
+
+  if [ ! -x "${ELECTRON_DIR}/dist/electron" ]; then
+    echo "Warning: Electron binary (${ELECTRON_DIR}/dist/electron) was not installed; launcher will fall back to browser mode." >&2
+  fi
   cd "${APP_DIR}"
 fi
 
@@ -72,7 +147,7 @@ ELECTRON_SANDBOX="\${APP_DIR}/desktop/node_modules/electron/dist/chrome-sandbox"
 
 if [ -x "\${ELECTRON_BIN}" ] && [ -x "\${ELECTRON_DIST_BIN}" ]; then
   ELECTRON_SANDBOX_FLAG=""
-  if [ ! -u "\${ELECTRON_SANDBOX}" ]; then
+  if [ ! -u "\${ELECTRON_SANDBOX}" ] || [ "\$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
     ELECTRON_SANDBOX_FLAG="--no-sandbox"
   fi
   ELECTRON_LOG="\${STATE_DIR}/electron.log"
@@ -177,7 +252,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "FyxOr NetMap v2.3.0 installed successfully!"
+echo "FyxOr NetMap v2.3.1 installed successfully!"
 echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
 echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
 echo "  - Tip: make sure ~/.local/bin is in your PATH."
