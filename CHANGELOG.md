@@ -2,6 +2,13 @@
 
 All notable changes to **FyxOr NetMap** are documented in this file.
 
+## [2.6.1] - 2026-12-17
+
+### Fixed
+- **Automatic `.env` Loading & Password Setup**: `server.ts` now loads `.env` via `dotenv` at startup, `fyxor-netmap.service` includes `EnvironmentFile=-.../.env`, and `install-linux.sh --server` interactively prompts to set `FYXOR_ADMIN_PASSWORD` (`chmod 600`) and verifies live `/api/health` status after restart.
+- **Remote Live NIC Packet Capture (`tcpdump`)**: Accepted `FYXOR_ALLOW_LOCAL_SCAN=1|true|yes`, added `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN` + `CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN` in `fyxor-netmap.service` so `tcpdump` works under full `systemd` hardening, and improved remote disconnect diagnostics in the Packets UI.
+- **Node.js 18.19+ Pre-Built Release Support**: Pre-built GitHub release tarballs (`fyxor-netmap-vX.Y.Z-linux.tar.gz`) preserve newer `dist/` timestamps so older Linux hardware running Node 18.19+ installs and runs with zero Vite rebuild step.
+
 ## [2.6.0] - 2026-12-17
 
 ### Added

@@ -73,6 +73,7 @@ fi
 echo "==> Checking FyxOr NetMap dependencies & build in ${APP_DIR}..."
 cd "${APP_DIR}"
 export npm_config_legacy_peer_deps=true
+export npm_config_engine_strict=false
 
 NEEDS_BUILD=0
 if [ "${FORCE_REBUILD}" -eq 1 ] || [ ! -f "${APP_DIR}/dist/index.html" ] || [ ! -f "${APP_DIR}/dist/server.mjs" ]; then
@@ -86,6 +87,17 @@ elif [ -d "${APP_DIR}/src" ] && [ -n "$(find "${APP_DIR}/src" "${APP_DIR}/server
 fi
 
 if [ "${NEEDS_BUILD}" -eq 1 ]; then
+  NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+  NODE_MINOR=$(node -p "process.versions.node.split('.')[1]")
+  if [ "${NODE_MAJOR}" -lt 20 ] || { [ "${NODE_MAJOR}" -eq 20 ] && [ "${NODE_MINOR}" -lt 12 ]; }; then
+    echo "Error: Building from source requires Node.js 20.12+ (found $(node -v))." >&2
+    echo "Tip for older hardware running Node 18:" >&2
+    echo "  Download the pre-built fyxor-netmap-vX.Y.Z-linux.tar.gz from GitHub Releases" >&2
+    echo "  and run './install-linux.sh --server --https' (no build step needed on Node 18.19+)." >&2
+    echo "Or install Node 20 LTS on Ubuntu/Debian:" >&2
+    echo "  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs" >&2
+    exit 1
+  fi
   echo "==> Source changes detected (or missing dist/); installing dependencies & rebuilding..."
   npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
   npm run build
@@ -465,7 +477,7 @@ SVCEOF
     exit 1
   fi
 
-  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.0")
+  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.1")
   LIVE_AUTH=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(d.authRequired?'ENABLED':'DISABLED');" 2>/dev/null || echo "UNKNOWN")
   TCPDUMP_STATUS="not installed (run: sudo apt-get install -y tcpdump)"
   if command -v tcpdump >/dev/null 2>&1; then
@@ -483,7 +495,7 @@ SVCEOF
   fi
 else
   echo ""
-  echo "FyxOr NetMap v2.6.0 installed successfully!"
+  echo "FyxOr NetMap v2.6.1 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then

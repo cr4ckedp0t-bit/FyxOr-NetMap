@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v2.6.0)'
+        description: 'Release tag to publish (e.g. v2.6.1)'
         required: true
-        default: 'v2.6.0'
+        default: 'v2.6.1'
         type: string
 
 permissions:
@@ -65,6 +65,9 @@ jobs:
              install-linux.sh Dockerfile .dockerignore docker-compose.yml \
              .env.example .gitignore README.md LICENSE CHANGELOG.md \
              CONTRIBUTING.md SECURITY.md metadata.json "$STAGE/"
+          # Ensure pre-built dist/ is newer than source files so Node 18.19+ hosts skip Vite build
+          sleep 1
+          touch "$STAGE/dist/server.mjs" "$STAGE/dist/index.html"
           mkdir -p release-artifacts
           tar -czf "release-artifacts/fyxor-netmap-${TAG}-linux.tar.gz" -C release-staging "fyxor-netmap-${TAG}"
           (cd release-artifacts && sha256sum "fyxor-netmap-${TAG}-linux.tar.gz" > SHA256SUMS.txt)
