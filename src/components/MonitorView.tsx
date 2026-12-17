@@ -1,15 +1,23 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
   Bell,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  Save,
   Search,
+  Send,
+  Server,
   Trash2,
 } from 'lucide-react';
 import type {
+  AlertChannel,
+  AlertChannelType,
+  BackgroundMonitorConfig,
+  DaemonStatusSnapshot,
   MonitorConfig,
   MonitorEvent,
   MonitorSeverity,
@@ -28,6 +36,7 @@ import { DeviceIcon, ROLE_CHIP_STYLES, STATUS_META } from './DeviceIcon';
 
 interface MonitorViewProps {
   map: TopologyMap;
+  maps: TopologyMap[];
   config: MonitorConfig;
   events: MonitorEvent[];
   checking: boolean;
@@ -36,6 +45,11 @@ interface MonitorViewProps {
   lastSweepDurationMs: number | null;
   probeCapability: ProbeCapabilityMode;
   sweepNotice: string | null;
+  backgroundMonitor: BackgroundMonitorConfig;
+  alertChannels: AlertChannel[];
+  daemonStatus: DaemonStatusSnapshot | null;
+  cloudRuntime: boolean;
+  serverSyncedAt: string | null;
   onUpdateConfig: (updater: (prev: MonitorConfig) => MonitorConfig) => void;
   onRunSweep: () => void;
   onCheckSingleNode: (nodeId: string) => void;
@@ -43,6 +57,14 @@ interface MonitorViewProps {
   onClearEvents: () => void;
   onInspectNode: (nodeId: string) => void;
   onJumpToDiscover: () => void;
+  onSaveDaemonAndAlerts: (
+    bg: BackgroundMonitorConfig,
+    channels: AlertChannel[]
+  ) => Promise<boolean>;
+  onTriggerDaemonSweep: () => Promise<void>;
+  onTestAlertChannel: (
+    channelId: string
+  ) => Promise<{ ok: boolean; detail: string }>;
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -151,6 +173,7 @@ function isServiceHealthy(svc: ServicePort): boolean {
 
 export function MonitorView({
   map,
+  maps,
   config,
   events,
   checking,
@@ -159,6 +182,11 @@ export function MonitorView({
   lastSweepDurationMs,
   probeCapability,
   sweepNotice,
+  backgroundMonitor,
+  alertChannels,
+  daemonStatus,
+  cloudRuntime,
+  serverSyncedAt,
   onUpdateConfig,
   onRunSweep,
   onCheckSingleNode,
@@ -166,13 +194,79 @@ export function MonitorView({
   onClearEvents,
   onInspectNode,
   onJumpToDiscover,
+  onSaveDaemonAndAlerts,
+  onTriggerDaemonSweep,
+  onTestAlertChannel,
 }: MonitorViewProps) {
-  const [activeTab, setActiveTab] = useState<'hosts' | 'services'>('hosts');
+  const [activeTab, setActiveTab] = useState<'hosts' | 'services' | 'alerts'>('hosts');
   const [query, setQuery] = useState('');
   const [hostFilter, setHostFilter] = useState<'all' | 'issues' | NodeStatus>('all');
   const [serviceFilter, setServiceFilter] = useState<'all' | 'issues' | 'open' | 'closed'>('all');
   const [eventScope, setEventScope] = useState<'map' | 'all'>('map');
   const [severityFilter, setSeverityFilter] = useState<'all' | MonitorSeverity>('all');
+
+  // Draft state for server background daemon & webhook channels
+  const [draftBg, setDraftBg] = useState<BackgroundMonitorConfig>(backgroundMonitor);
+  const [draftChannels, setDraftChannels] = useState<AlertChannel[]>(alertChannels);
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [daemonSweeping, setDaemonSweeping] = useState(false);
+  const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
+  const [testFeedback, setTestFeedback] = useState<Record<string, { ok: boolean; detail: string }>>({});
+
+  useEffect(() => {
+    setDraftBg(backgroundMonitor);
+  }, [backgroundMonitor]);
+
+  useEffect(() => {
+    setDraftChannels(alertChannels);
+  }, [alertChannels]);
+
+  const handleAddChannel = () => {
+    if (draftChannels.length >= 8) return;
+    setDraftChannels((prev) => [
+      ...prev,
+      {
+        id: `ch-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: `Alert Channel ${prev.length + 1}`,
+        type: 'discord',
+        url: '',
+        enabled: true,
+        minSeverity: 'critical',
+      },
+    ]);
+  };
+
+  const handleSaveServerSettings = async () => {
+    setSavingAlerts(true);
+    setSaveMessage(null);
+    const cleanedChannels = draftChannels.filter((c) => c.url.trim().length > 0);
+    const ok = await onSaveDaemonAndAlerts(draftBg, cleanedChannels);
+    setSavingAlerts(false);
+    setSaveMessage(ok ? 'Saved to server workspace.' : 'Failed to save settings to server.');
+  };
+
+  const handleRunDaemonNow = async () => {
+    setDaemonSweeping(true);
+    try {
+      await onTriggerDaemonSweep();
+    } finally {
+      setDaemonSweeping(false);
+    }
+  };
+
+  const handleTestChannel = async (channelId: string) => {
+    setTestingChannelId(channelId);
+    try {
+      // Save first so newly added/edited channel URLs exist on the server
+      const cleanedChannels = draftChannels.filter((c) => c.url.trim().length > 0);
+      await onSaveDaemonAndAlerts(draftBg, cleanedChannels);
+      const res = await onTestAlertChannel(channelId);
+      setTestFeedback((prev) => ({ ...prev, [channelId]: res }));
+    } finally {
+      setTestingChannelId(null);
+    }
+  };
 
   const serviceRows = useMemo(() => {
     const out: Array<{ node: NetworkNode; svc: ServicePort; index: number }> = [];
@@ -608,64 +702,383 @@ export function MonitorView({
                   >
                     Services ({stats.totalServices})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('alerts')}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                      activeTab === 'alerts'
+                        ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                        : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    Daemon &amp; Alerts ({alertChannels.filter((c) => c.enabled).length})
+                  </button>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder={
-                      activeTab === 'services'
-                        ? 'Filter service, port, host...'
-                        : 'Filter host or IP...'
-                    }
-                    className="h-8 w-44 pl-8 pr-2.5 text-xs rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100"
-                  />
-                </div>
+              {activeTab !== 'alerts' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder={
+                        activeTab === 'services'
+                          ? 'Filter service, port, host...'
+                          : 'Filter host or IP...'
+                      }
+                      className="h-8 w-44 pl-8 pr-2.5 text-xs rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100"
+                    />
+                  </div>
 
-                {activeTab === 'hosts' ? (
-                  <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
-                    {(['all', 'issues', 'up', 'degraded', 'down'] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        onClick={() => setHostFilter(st)}
-                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
-                          hostFilter === st
-                            ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
-                            : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        {st}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
-                    {(['all', 'issues', 'open', 'closed'] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        onClick={() => setServiceFilter(st)}
-                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
-                          serviceFilter === st
-                            ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
-                            : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        {st}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+                  {activeTab === 'hosts' ? (
+                    <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                      {(['all', 'issues', 'up', 'degraded', 'down'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setHostFilter(st)}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
+                            hostFilter === st
+                              ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                              : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                      {(['all', 'issues', 'open', 'closed'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setServiceFilter(st)}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md capitalize cursor-pointer whitespace-nowrap ${
+                            serviceFilter === st
+                              ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                              : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
-            {activeTab === 'hosts' ? (
+            {activeTab === 'alerts' ? (
+              <div className="p-5 space-y-6">
+                {/* 24/7 Server Background Monitor Daemon */}
+                <div className="space-y-3 pb-5 border-b border-slate-200 dark:border-neutral-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Server className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Server-Side Saved Maps &amp; 24/7 Background Daemon
+                      </h3>
+                    </div>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                      {serverSyncedAt
+                        ? `Server synced ${formatTime(serverSyncedAt)}`
+                        : 'Browser-local fallback'}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-slate-600 dark:text-zinc-400">
+                    Maps and alert channels automatically persist on your FyxOr NetMap server across devices. Enabling the background daemon keeps probing hosts and firing webhooks even when all browser tabs are closed.
+                  </p>
+
+                  {cloudRuntime && (
+                    <div className="px-3 py-2 rounded-lg border border-amber-500/30 bg-amber-500/5 text-xs text-amber-800 dark:text-amber-300">
+                      24/7 background probing runs on self-hosted Linux servers (disabled in Cloud Preview Mode). You can still configure and test HTTPS webhooks.
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draftBg.enabled}
+                        disabled={cloudRuntime}
+                        onChange={(e) => setDraftBg((prev) => ({ ...prev, enabled: e.target.checked }))}
+                        className="rounded border-slate-300 dark:border-neutral-700 text-cyan-600 focus:ring-cyan-500"
+                      />
+                      Enable 24/7 Daemon
+                    </label>
+
+                    <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                      <span>Monitored Map</span>
+                      <select
+                        value={draftBg.mapId ?? map.id}
+                        onChange={(e) => setDraftBg((prev) => ({ ...prev, mapId: e.target.value }))}
+                        className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs text-slate-900 dark:text-zinc-100"
+                      >
+                        {maps.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.nodes.length} hosts)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                      <span>Check Interval</span>
+                      <select
+                        value={draftBg.intervalSec}
+                        onChange={(e) =>
+                          setDraftBg((prev) => ({
+                            ...prev,
+                            intervalSec: Number(e.target.value) as BackgroundMonitorConfig['intervalSec'],
+                          }))
+                        }
+                        className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                      >
+                        <option value={15}>Every 15s</option>
+                        <option value={30}>Every 30s</option>
+                        <option value={60}>Every 60s</option>
+                        <option value={300}>Every 5 min</option>
+                      </select>
+                    </label>
+
+                    <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                      <span>Degraded RTT (ms)</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={10000}
+                        value={draftBg.defaultThresholdMs}
+                        onChange={(e) =>
+                          setDraftBg((prev) => ({
+                            ...prev,
+                            defaultThresholdMs: Math.max(5, Number(e.target.value) || 50),
+                          }))
+                        }
+                        className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draftBg.alertOnRecovery}
+                        onChange={(e) =>
+                          setDraftBg((prev) => ({ ...prev, alertOnRecovery: e.target.checked }))
+                        }
+                        className="rounded border-slate-300 dark:border-neutral-700 text-cyan-600 focus:ring-cyan-500"
+                      />
+                      Send recovery notifications when hosts come back online
+                    </label>
+
+                    <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                      {daemonStatus?.lastSweepAt && (
+                        <span>
+                          Last daemon sweep {formatTime(daemonStatus.lastSweepAt)} · {daemonStatus.lastCheckedHosts} hosts ({daemonStatus.lastSweepDurationMs} ms)
+                        </span>
+                      )}
+                      {!cloudRuntime && (
+                        <button
+                          type="button"
+                          onClick={handleRunDaemonNow}
+                          disabled={daemonSweeping}
+                          className="h-7 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-50 dark:hover:bg-neutral-800 text-xs font-sans font-medium text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${daemonSweeping ? 'animate-spin' : ''}`} />
+                          Run Sweep Now
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Webhook / Push Alert Channels */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Alert Notification Channels
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-zinc-400">
+                        Deliver real-time outage and recovery alerts to Discord, Slack, ntfy, or any JSON webhook endpoint.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleAddChannel}
+                      disabled={draftChannels.length >= 8}
+                      className="h-8 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-50 dark:hover:bg-neutral-800 text-xs font-medium text-slate-800 dark:text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Channel
+                    </button>
+                  </div>
+
+                  {draftChannels.length === 0 ? (
+                    <div className="p-6 text-center rounded-lg border border-dashed border-slate-200 dark:border-neutral-800 text-xs text-slate-500 dark:text-zinc-400">
+                      No alert channels configured yet. Click <strong>Add Channel</strong> to connect Discord, Slack, ntfy, or a webhook.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {draftChannels.map((ch) => {
+                        const fb = testFeedback[ch.id];
+                        return (
+                          <div
+                            key={ch.id}
+                            className="p-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-neutral-900/50 space-y-2.5"
+                          >
+                            <div className="grid grid-cols-1 md:grid-cols-[150px_115px_1fr_130px_auto] gap-2 items-center">
+                              <input
+                                type="text"
+                                value={ch.name}
+                                onChange={(e) =>
+                                  setDraftChannels((prev) =>
+                                    prev.map((item) =>
+                                      item.id === ch.id ? { ...item, name: e.target.value } : item
+                                    )
+                                  )
+                                }
+                                placeholder="Channel name"
+                                className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs text-slate-900 dark:text-zinc-100"
+                              />
+
+                              <select
+                                value={ch.type}
+                                onChange={(e) =>
+                                  setDraftChannels((prev) =>
+                                    prev.map((item) =>
+                                      item.id === ch.id
+                                        ? { ...item, type: e.target.value as AlertChannelType }
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs text-slate-900 dark:text-zinc-100"
+                              >
+                                <option value="discord">Discord</option>
+                                <option value="slack">Slack</option>
+                                <option value="ntfy">ntfy.sh / LAN</option>
+                                <option value="webhook">JSON Webhook</option>
+                              </select>
+
+                              <input
+                                type="url"
+                                value={ch.url}
+                                onChange={(e) =>
+                                  setDraftChannels((prev) =>
+                                    prev.map((item) =>
+                                      item.id === ch.id ? { ...item, url: e.target.value } : item
+                                    )
+                                  )
+                                }
+                                placeholder={
+                                  ch.type === 'ntfy'
+                                    ? 'https://ntfy.sh/my-homelab-alerts'
+                                    : ch.type === 'discord'
+                                      ? 'https://discord.com/api/webhooks/...'
+                                      : 'https://hooks.slack.com/services/...'
+                                }
+                                className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                              />
+
+                              <select
+                                value={ch.minSeverity}
+                                onChange={(e) =>
+                                  setDraftChannels((prev) =>
+                                    prev.map((item) =>
+                                      item.id === ch.id
+                                        ? { ...item, minSeverity: e.target.value as 'critical' | 'warning' }
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs text-slate-900 dark:text-zinc-100"
+                              >
+                                <option value="critical">Critical only</option>
+                                <option value="warning">Warning &amp; Critical</option>
+                              </select>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleTestChannel(ch.id)}
+                                  disabled={!ch.url.trim() || testingChannelId === ch.id}
+                                  className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-950 hover:bg-slate-100 dark:hover:bg-neutral-800 text-xs font-medium text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                                >
+                                  <Send className="w-3 h-3" />
+                                  {testingChannelId === ch.id ? 'Sending...' : 'Test'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDraftChannels((prev) => prev.filter((item) => item.id !== ch.id))
+                                  }
+                                  aria-label="Remove alert channel"
+                                  className="h-8 w-8 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 hover:bg-red-500/10 text-slate-500 hover:text-red-500 inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={ch.enabled}
+                                  onChange={(e) =>
+                                    setDraftChannels((prev) =>
+                                      prev.map((item) =>
+                                        item.id === ch.id ? { ...item, enabled: e.target.checked } : item
+                                      )
+                                    )
+                                  }
+                                  className="rounded border-slate-300 dark:border-neutral-700 text-cyan-600"
+                                />
+                                Enabled
+                              </label>
+
+                              <span
+                                className={`font-mono ${
+                                  fb
+                                    ? fb.ok
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-red-600 dark:text-red-400'
+                                    : 'text-slate-400 dark:text-zinc-500'
+                                }`}
+                              >
+                                {fb?.detail || ch.lastStatus || 'Not tested yet'}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                    <span className="text-xs text-slate-500 dark:text-zinc-400">
+                      {saveMessage ?? ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveServerSettings()}
+                      disabled={savingAlerts}
+                      className="h-9 px-4 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {savingAlerts ? 'Saving...' : 'Save Daemon & Alert Settings'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : activeTab === 'hosts' ? (
               filteredNodes.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500 dark:text-zinc-400">
                   No hosts match the current filter.

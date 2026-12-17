@@ -3,6 +3,7 @@ import { Box, Check, Copy, Download, Globe, Loader2, MonitorDown, Terminal, X } 
 import type { DeviceRole, NetworkNode, NodeStatus, OsFamily, TopologyMap } from '../types/network';
 import { OS_LABELS, ROLE_LABELS } from './DeviceIcon';
 import { deriveSubnetFromIp, exportTopologyAsMarkdown, exportTopologyAsSvg } from '../utils/parsers';
+import { triggerProtectedDownload } from '../utils/authClient';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface AddHostModalProps {
@@ -416,26 +417,26 @@ StartupWMClass=FyxOr NetMap
 
           <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 space-y-2.5">
             <div className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-              Download Updated App Package (v2.3.1 — Packet Sniffer + Enhanced LAN Scan)
+              Download Updated App Package (v2.4.0 — Daemon, Webhooks, Live NIC &amp; SNMP)
             </div>
 
-            <a
-              href="/api/download/fyxor-netmap.zip?v=2.3.1"
-              download="fyxor-netmap-latest.zip"
-              className="w-full h-10 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 flex items-center justify-between text-xs font-medium"
+            <button
+              type="button"
+              onClick={() => void triggerProtectedDownload('/api/download/fyxor-netmap.zip?v=2.4.0', 'fyxor-netmap-latest.zip')}
+              className="w-full h-10 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 flex items-center justify-between text-xs font-medium cursor-pointer"
             >
               <span>Download Full App Source &amp; Build (.zip)</span>
               <Download className="w-4 h-4" />
-            </a>
+            </button>
 
-            <a
-              href="/api/download/linux-bundle.tar.gz?v=2.3.1"
-              download="fyxor-netmap-linux.tar.gz"
-              className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 text-slate-800 dark:text-zinc-200 flex items-center justify-between text-xs font-medium"
+            <button
+              type="button"
+              onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.4.0', 'fyxor-netmap-linux.tar.gz')}
+              className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 text-slate-800 dark:text-zinc-200 flex items-center justify-between text-xs font-medium cursor-pointer"
             >
               <span>Download Local Linux Installer (.tar.gz)</span>
               <Download className="w-4 h-4 text-slate-500" />
-            </a>
+            </button>
 
             <button
               type="button"

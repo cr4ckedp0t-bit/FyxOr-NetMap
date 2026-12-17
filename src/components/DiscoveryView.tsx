@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, Download, Globe, Play, Radar, RefreshCw, Terminal } from 'lucide-react';
+import { Check, Copy, Download, Globe, Network, Play, Radar, RefreshCw, Terminal } from 'lucide-react';
+import { apiFetch, triggerProtectedDownload } from '../utils/authClient';
 import type {
   CapabilitiesResponse,
   DnsProbeResponse,
@@ -9,6 +10,7 @@ import type {
   NetworkLink,
   NetworkNode,
   ServicePort,
+  SnmpDiscoveryResponse,
 } from '../types/network';
 import {
   buildLanAgentScript,
@@ -21,10 +23,11 @@ import {
 import { DeviceIcon, OS_LABELS, ROLE_LABELS } from './DeviceIcon';
 
 interface DiscoveryViewProps {
+  existingNodes?: NetworkNode[];
   onCommitDiscovered: (nodes: NetworkNode[], links: NetworkLink[], mode: 'merge' | 'new', mapTitle?: string) => void;
 }
 
-type DiscoveryTab = 'local_lan' | 'public_dns';
+type DiscoveryTab = 'local_lan' | 'snmp_l2' | 'public_dns';
 type ScannerBackend = 'checking' | 'local_server' | 'local_agent' | 'cloud_only';
 
 function isPrivateOrLocalTarget(target: string): boolean {
@@ -35,7 +38,7 @@ function isPrivateOrLocalTarget(target: string): boolean {
   return clean === 'localhost' || clean.endsWith('.local') || clean.endsWith('.lan');
 }
 
-export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
+export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: DiscoveryViewProps) {
   const [tab, setTab] = useState<DiscoveryTab>('local_lan');
 
   // Local LAN scanner state
@@ -58,6 +61,15 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
   const [lanResult, setLanResult] = useState<{ nodes: NetworkNode[]; links: NetworkLink[] } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState<'agent' | 'nmap' | null>(null);
 
+  // SNMP / LLDP / CDP Layer-2 switch discovery state
+  const [snmpTarget, setSnmpTarget] = useState('192.168.1.1');
+  const [snmpCommunity, setSnmpCommunity] = useState('public');
+  const [snmpPort, setSnmpPort] = useState('161');
+  const [snmpLoading, setSnmpLoading] = useState(false);
+  const [snmpError, setSnmpError] = useState<string | null>(null);
+  const [snmpResponse, setSnmpResponse] = useState<SnmpDiscoveryResponse | null>(null);
+  const [snmpGraph, setSnmpGraph] = useState<{ nodes: NetworkNode[]; links: NetworkLink[] } | null>(null);
+
   // Public DNS & TCP discovery state
   const [publicTarget, setPublicTarget] = useState('example.com');
   const [publicPortPreset, setPublicPortPreset] = useState<string>('well_known');
@@ -74,7 +86,7 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
     try {
       const capController = new AbortController();
       const capTimer = setTimeout(() => capController.abort(), 3000);
-      const capRes = await fetch('/api/capabilities', {
+      const capRes = await apiFetch('/api/capabilities', {
         cache: 'no-store',
         signal: capController.signal,
       });
@@ -181,7 +193,7 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
 
     try {
       const endpoint = backendMode === 'local_server' ? '/api/probe/lan' : `${LOCAL_AGENT_URL}/scan`;
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -318,12 +330,12 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
       }
 
       const [dnsRes, hostRes] = await Promise.all([
-        fetch('/api/probe/dns', {
+        apiFetch('/api/probe/dns', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target: clean }),
         }),
-        fetch('/api/probe/host', {
+        apiFetch('/api/probe/host', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target: clean, portRange: effectivePublicPortSpec }),
@@ -461,6 +473,169 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
     }
   };
 
+  const runSnmpDiscovery = async () => {
+    const cleanTarget = snmpTarget.trim();
+    if (!cleanTarget) return;
+    setSnmpLoading(true);
+    setSnmpError(null);
+    setSnmpResponse(null);
+    setSnmpGraph(null);
+
+    try {
+      const portNum = Number(snmpPort) || 161;
+      const res = await apiFetch('/api/probe/snmp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target: cleanTarget,
+          community: snmpCommunity.trim() || 'public',
+          port: portNum,
+        }),
+      });
+      const json = (await res.json()) as SnmpDiscoveryResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error ?? 'SNMP discovery failed.');
+      }
+      setSnmpResponse(json);
+
+      // Build L2 topology graph from SNMP devices, LLDP/CDP neighbors, and BRIDGE-MIB MAC correlations
+      const now = Date.now();
+      const nodes: NetworkNode[] = [];
+      const links: NetworkLink[] = [];
+      const nodeByKey = new Map<string, NetworkNode>();
+      const linkSeen = new Set<string>();
+
+      const existingByMac = new Map<string, NetworkNode>();
+      for (const ex of existingNodes) {
+        if (ex.mac) existingByMac.set(ex.mac.toUpperCase(), ex);
+      }
+
+      json.devices.forEach((dev, idx) => {
+        const subnet = dev.ip.includes('.') ? `${dev.ip.split('.').slice(0, 3).join('.')}.0/24` : 'LAN';
+        const primaryMac = dev.interfaces.find((i) => i.mac)?.mac;
+        const upCount = dev.interfaces.filter((i) => i.operStatus === 'up').length;
+        const node: NetworkNode = {
+          id: `snmp-${idx}-${now}`,
+          hostname: dev.sysName || dev.ip,
+          ip: dev.ip,
+          mac: primaryMac,
+          vendor: dev.vendor,
+          subnet,
+          role: dev.role,
+          os: dev.os,
+          osVersion: dev.sysDescr.slice(0, 80) || undefined,
+          status: 'up',
+          latencyMs: dev.latencyMs,
+          services: [{ port: portNum, protocol: 'udp', service: 'snmp', state: 'open', latencyMs: dev.latencyMs }],
+          notes: `${dev.interfaces.length} interfaces (${upCount} up)${dev.sysLocation ? ` · ${dev.sysLocation}` : ''}`,
+          x: 240 + (idx % 4) * 280,
+          y: 160 + Math.floor(idx / 4) * 220,
+        };
+        nodes.push(node);
+        nodeByKey.set(dev.ip.toLowerCase(), node);
+        nodeByKey.set(node.hostname.toLowerCase(), node);
+      });
+
+      const addEdge = (srcId: string, dstId: string, label: string, speedMbps?: number | null) => {
+        if (srcId === dstId) return;
+        const edgeKey = [srcId, dstId].sort().join('::');
+        if (linkSeen.has(edgeKey)) return;
+        linkSeen.add(edgeKey);
+        const bw =
+          speedMbps && speedMbps >= 10000
+            ? `${Math.round(speedMbps / 1000)}G`
+            : speedMbps && speedMbps >= 1000
+              ? `${Math.round(speedMbps / 1000)}G`
+              : speedMbps
+                ? `${speedMbps}M`
+                : '1G';
+        links.push({
+          id: `l2-link-${links.length}-${now}`,
+          source: srcId,
+          target: dstId,
+          type: speedMbps && speedMbps >= 10000 ? 'fiber' : 'ethernet',
+          bandwidth: bw,
+          label,
+        });
+      };
+
+      // Map LLDP & CDP neighbors
+      json.devices.forEach((dev) => {
+        const srcNode = nodeByKey.get(dev.ip.toLowerCase());
+        if (!srcNode) return;
+
+        dev.neighbors.forEach((nbr, nIdx) => {
+          const lookupIp = nbr.remoteIp?.toLowerCase();
+          const lookupName = nbr.remoteName.toLowerCase();
+          let dstNode =
+            (lookupIp ? nodeByKey.get(lookupIp) : undefined) ??
+            nodeByKey.get(lookupName);
+
+          if (!dstNode) {
+            dstNode = {
+              id: `l2-nbr-${nodes.length}-${nIdx}-${now}`,
+              hostname: nbr.remoteName,
+              ip: nbr.remoteIp || nbr.remoteChassisId || 'L2 Neighbor',
+              mac: nbr.remoteChassisId && /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(nbr.remoteChassisId) ? nbr.remoteChassisId : undefined,
+              subnet: srcNode.subnet,
+              role: /switch|catalyst|usw|procurve|nexus/i.test(`${nbr.remoteName} ${nbr.remotePlatform ?? ''}`)
+                ? 'switch'
+                : /ap|uap|u6|wireless/i.test(`${nbr.remoteName} ${nbr.remotePlatform ?? ''}`)
+                  ? 'access_point'
+                  : /router|gw|firewall|pfsense|opnsense/i.test(`${nbr.remoteName} ${nbr.remotePlatform ?? ''}`)
+                    ? 'router'
+                    : 'server',
+              os: 'unknown',
+              osVersion: nbr.remotePlatform?.slice(0, 80),
+              status: 'up',
+              services: [],
+              notes: `Discovered via ${nbr.protocol} on ${srcNode.hostname} (${nbr.localPort})`,
+              x: srcNode.x + 220,
+              y: srcNode.y + 180 + (nIdx % 3) * 110,
+            };
+            nodes.push(dstNode);
+            if (lookupIp) nodeByKey.set(lookupIp, dstNode);
+            nodeByKey.set(lookupName, dstNode);
+          }
+
+          const matchedIf = dev.interfaces.find(
+            (i) => i.ifIndex === nbr.localIfIndex || i.name === nbr.localPort
+          );
+          addEdge(
+            srcNode.id,
+            dstNode.id,
+            `${nbr.localPort} ↔ ${nbr.remotePort} (${nbr.protocol})`,
+            matchedIf?.speedMbps
+          );
+        });
+
+        // Correlate BRIDGE-MIB MAC table entries with existing map hosts
+        dev.fdbEntries.forEach((entry) => {
+          const matchedExisting = existingByMac.get(entry.mac.toUpperCase());
+          if (!matchedExisting) return;
+          let targetNode = nodeByKey.get(matchedExisting.ip.toLowerCase());
+          if (!targetNode) {
+            targetNode = {
+              ...matchedExisting,
+              x: srcNode.x + 180,
+              y: srcNode.y + 200,
+            };
+            nodes.push(targetNode);
+            nodeByKey.set(matchedExisting.ip.toLowerCase(), targetNode);
+          }
+          const matchedIf = dev.interfaces.find((i) => i.ifIndex === entry.ifIndex);
+          addEdge(srcNode.id, targetNode.id, `${entry.portName} (FDB MAC)`, matchedIf?.speedMbps);
+        });
+      });
+
+      setSnmpGraph({ nodes, links });
+    } catch (err) {
+      setSnmpError(err instanceof Error ? err.message : 'SNMP discovery failed.');
+    } finally {
+      setSnmpLoading(false);
+    }
+  };
+
   const agentRunCmd = 'node ~/Downloads/fyxor-lan-agent.mjs';
   const nmapScanCmd = `nmap -T4 -p ${effectiveLanPortSpec} -oX lan-scan.xml ${cidrInput || '192.168.1.0/24'}`;
   const scannerReady = backendMode === 'local_server' || backendMode === 'local_agent';
@@ -493,6 +668,18 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
             </button>
             <button
               type="button"
+              onClick={() => setTab('snmp_l2')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                tab === 'snmp_l2'
+                  ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Network className="w-3.5 h-3.5" />
+              SNMP / L2 Switch
+            </button>
+            <button
+              type="button"
               onClick={() => setTab('public_dns')}
               className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
                 tab === 'public_dns'
@@ -506,7 +693,189 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
           </div>
         </div>
 
-        {tab === 'local_lan' ? (
+        {tab === 'snmp_l2' ? (
+          <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-6 space-y-5">
+            <div className="pb-4 border-b border-slate-200 dark:border-neutral-800">
+              <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                SNMPv2c · LLDP · CDP · Switch Port Discovery
+              </div>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                Query managed switches, routers, and firewalls over SNMPv2c to map real IF-MIB interfaces, LLDP/CDP neighbor links, and BRIDGE-MIB MAC-to-port tables.
+              </p>
+            </div>
+
+            {backendMode !== 'local_server' && (
+              <div className="px-3.5 py-2.5 rounded-lg border border-amber-500/30 bg-amber-500/5 text-xs text-amber-800 dark:text-amber-300">
+                SNMP switch discovery requires a local self-hosted FyxOr NetMap server on your LAN (UDP 161 cannot traverse from cloud preview).
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-[1fr_180px_90px_auto] gap-3 items-end">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                  Switch IP, List, or Subnet (/24–/32)
+                </label>
+                <input
+                  type="text"
+                  value={snmpTarget}
+                  onChange={(e) => setSnmpTarget(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !snmpLoading) void runSnmpDiscovery();
+                  }}
+                  placeholder="192.168.1.1, 192.168.1.2 or 192.168.1.0/24"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                  SNMPv2c Community
+                </label>
+                <input
+                  type="password"
+                  value={snmpCommunity}
+                  onChange={(e) => setSnmpCommunity(e.target.value)}
+                  placeholder="public"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                  UDP Port
+                </label>
+                <input
+                  type="text"
+                  value={snmpPort}
+                  onChange={(e) => setSnmpPort(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={runSnmpDiscovery}
+                disabled={snmpLoading || backendMode !== 'local_server'}
+                className="h-10 px-4 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5" />
+                {snmpLoading ? 'Querying SNMP...' : 'Discover L2 Topology'}
+              </button>
+            </div>
+
+            {snmpError && (
+              <div className="px-3.5 py-2.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs text-red-700 dark:text-red-300">
+                {snmpError}
+              </div>
+            )}
+
+            {snmpResponse && (
+              <div className="space-y-4 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600 dark:text-zinc-400 font-mono tabular-nums">
+                    Queried {snmpResponse.queriedCount} target{snmpResponse.queriedCount === 1 ? '' : 's'} ·{' '}
+                    <span className="text-slate-900 dark:text-zinc-100 font-semibold">
+                      {snmpResponse.respondedCount} SNMP device{snmpResponse.respondedCount === 1 ? '' : 's'} responded
+                    </span>{' '}
+                    · {snmpResponse.durationMs} ms
+                  </div>
+
+                  {snmpGraph && snmpGraph.nodes.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onCommitDiscovered(snmpGraph.nodes, snmpGraph.links, 'merge')}
+                        className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-slate-50 dark:hover:bg-neutral-800 text-xs font-medium text-slate-800 dark:text-zinc-100 cursor-pointer"
+                      >
+                        Merge L2 Links into Active Map
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onCommitDiscovered(snmpGraph.nodes, snmpGraph.links, 'new', `SNMP L2: ${snmpTarget.trim()}`)
+                        }
+                        className="px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Create New L2 Map
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {snmpResponse.devices.length === 0 ? (
+                  <div className="p-6 text-center rounded-lg border border-slate-200 dark:border-neutral-800 text-xs text-slate-500 dark:text-zinc-400">
+                    No SNMPv2c agents responded on UDP {snmpPort}. Confirm SNMPv2c is enabled on your switch/router and verify the community string.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {snmpResponse.devices.map((dev) => {
+                      const upPorts = dev.interfaces.filter((i) => i.operStatus === 'up');
+                      return (
+                        <div
+                          key={dev.ip}
+                          className="border border-slate-200 dark:border-neutral-800 rounded-lg p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                                {dev.sysName}{' '}
+                                <span className="font-mono text-xs font-normal text-slate-500 dark:text-zinc-400">
+                                  ({dev.ip})
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                                {[dev.vendor, ROLE_LABELS[dev.role], `${upPorts.length}/${dev.interfaces.length} ports up`, `${dev.neighbors.length} LLDP/CDP neighbors`, `${dev.fdbEntries.length} MAC FDB entries`]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            </div>
+                            <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                              {dev.latencyMs} ms
+                            </div>
+                          </div>
+
+                          {dev.sysDescr && (
+                            <div className="text-[11px] font-mono text-slate-600 dark:text-zinc-400 truncate">
+                              {dev.sysDescr}
+                            </div>
+                          )}
+
+                          {dev.neighbors.length > 0 && (
+                            <div className="border border-slate-200 dark:border-neutral-800 rounded-md overflow-hidden">
+                              <table className="w-full text-xs">
+                                <thead className="bg-slate-50 dark:bg-neutral-900 text-slate-500 dark:text-zinc-400">
+                                  <tr>
+                                    <th className="text-left font-medium px-3 py-1.5">Proto</th>
+                                    <th className="text-left font-medium px-3 py-1.5">Local Port</th>
+                                    <th className="text-left font-medium px-3 py-1.5">Neighbor Device</th>
+                                    <th className="text-left font-medium px-3 py-1.5">Remote Port</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-200 dark:divide-neutral-800">
+                                  {dev.neighbors.map((nbr, nIdx) => (
+                                    <tr key={`${nbr.localPort}-${nbr.remoteName}-${nIdx}`} className="h-8">
+                                      <td className="px-3 font-mono text-cyan-700 dark:text-cyan-400">{nbr.protocol}</td>
+                                      <td className="px-3 font-mono text-slate-800 dark:text-zinc-200">{nbr.localPort}</td>
+                                      <td className="px-3 font-medium text-slate-900 dark:text-zinc-100">
+                                        {nbr.remoteName}
+                                        {nbr.remoteIp ? ` (${nbr.remoteIp})` : ''}
+                                      </td>
+                                      <td className="px-3 font-mono text-slate-600 dark:text-zinc-300">{nbr.remotePort}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : tab === 'local_lan' ? (
           <div className="space-y-4">
             <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-neutral-800">
@@ -572,14 +941,14 @@ export function DiscoveryView({ onCommitDiscovered }: DiscoveryViewProps) {
                       Or install the full app locally on Linux, or capture with <code className="font-mono">nmap</code>:
                     </span>
                     <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href="/api/download/linux-bundle.tar.gz?v=2.3.1"
-                        download="fyxor-netmap-linux.tar.gz"
-                        className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 text-[11px] font-medium flex items-center gap-1.5"
+                      <button
+                        type="button"
+                        onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.4.0', 'fyxor-netmap-linux.tar.gz')}
+                        className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />
                         Download Full Linux App (.tar.gz)
-                      </a>
+                      </button>
                       <button
                         type="button"
                         onClick={() => copyCommand('nmap', nmapScanCmd)}

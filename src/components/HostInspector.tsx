@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Activity, Plus, Route, Trash2, X } from 'lucide-react';
+import { apiFetch } from '../utils/authClient';
 import type {
   CapabilitiesResponse,
   DeviceRole,
@@ -181,7 +182,7 @@ export function HostInspector({
     let hasLocalAgent = false;
 
     try {
-      const capRes = await fetch('/api/capabilities');
+      const capRes = await apiFetch('/api/capabilities');
       if (capRes.ok) {
         const cap = (await capRes.json()) as CapabilitiesResponse;
         hasLocalServer = Boolean(cap.localLanScan);
@@ -225,7 +226,7 @@ export function HostInspector({
           ? { target: probeTarget, ports: portsToProbe }
           : { target: probeTarget, portRange: effectivePortSpec };
 
-      const res = await fetch(probeEndpoint, {
+      const res = await apiFetch(probeEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),

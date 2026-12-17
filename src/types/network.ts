@@ -248,3 +248,113 @@ export interface MonitorCheckResponse {
   source: 'server' | 'agent' | 'preview';
   results: MonitorHostResult[];
 }
+
+export type AlertChannelType = 'discord' | 'slack' | 'ntfy' | 'webhook';
+
+export interface AlertChannel {
+  id: string;
+  name: string;
+  type: AlertChannelType;
+  url: string;
+  enabled: boolean;
+  minSeverity: 'critical' | 'warning';
+  lastSentAt?: string;
+  lastStatus?: string;
+}
+
+export interface BackgroundMonitorConfig {
+  enabled: boolean;
+  mapId: string | null;
+  intervalSec: 15 | 30 | 60 | 300;
+  defaultThresholdMs: number;
+  alertOnRecovery: boolean;
+}
+
+export interface DaemonStatusSnapshot {
+  running: boolean;
+  lastSweepAt: string | null;
+  lastSweepDurationMs: number | null;
+  lastCheckedHosts: number;
+  lastError: string | null;
+  storagePath: string;
+}
+
+export interface ServerWorkspaceResponse {
+  version: number;
+  updatedAt: string | null;
+  activeMapId: string | null;
+  maps: TopologyMap[];
+  backgroundMonitor: BackgroundMonitorConfig;
+  alertChannels: AlertChannel[];
+  daemonEvents: MonitorEvent[];
+  daemonStatus: DaemonStatusSnapshot;
+  cloudRuntime: boolean;
+}
+
+export interface SnmpInterfaceInfo {
+  ifIndex: number;
+  name: string;
+  descr: string;
+  operStatus: 'up' | 'down' | 'testing' | 'unknown';
+  speedMbps: number | null;
+  mac?: string;
+}
+
+export interface SnmpNeighborInfo {
+  protocol: 'LLDP' | 'CDP';
+  localIfIndex: number | null;
+  localPort: string;
+  remoteName: string;
+  remotePort: string;
+  remotePlatform?: string;
+  remoteIp?: string;
+  remoteChassisId?: string;
+}
+
+export interface SnmpFdbEntry {
+  mac: string;
+  ifIndex: number;
+  portName: string;
+}
+
+export interface SnmpDeviceResult {
+  ip: string;
+  sysName: string;
+  sysDescr: string;
+  sysObjectId: string;
+  sysLocation?: string;
+  sysUptimeSec: number | null;
+  role: DeviceRole;
+  vendor?: string;
+  os: OsFamily;
+  interfaces: SnmpInterfaceInfo[];
+  neighbors: SnmpNeighborInfo[];
+  fdbEntries: SnmpFdbEntry[];
+  latencyMs: number;
+}
+
+export interface SnmpDiscoveryResponse {
+  queriedCount: number;
+  respondedCount: number;
+  durationMs: number;
+  devices: SnmpDeviceResult[];
+}
+
+export type LiveCaptureFilterPreset =
+  | 'all'
+  | 'tcp'
+  | 'udp'
+  | 'dns'
+  | 'http_https'
+  | 'ssh'
+  | 'icmp_arp'
+  | 'snmp';
+
+export interface LiveCaptureCapability {
+  available: boolean;
+  binary: string | null;
+  canCapture: boolean;
+  reason?: string;
+  interfaces: Array<{ name: string; address: string; cidr: string }>;
+}
+

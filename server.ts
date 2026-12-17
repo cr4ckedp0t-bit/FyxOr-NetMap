@@ -1,6 +1,7 @@
 import express from 'express';
 import type { Request, Response } from 'express';
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
@@ -13,6 +14,14 @@ import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import {
+  probeLiveCaptureCapability,
+  startLivePacketCapture,
+  validateCaptureInterface,
+  validateCapturePreset,
+} from './server/liveCapture';
+import { runSnmpSweep } from './server/snmpDiscovery';
+import { WorkspaceStoreAndDaemon, type DaemonProbeOutcome, type DaemonProbeTarget } from './server/storageAndDaemon';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -1959,13 +1968,121 @@ function isAllowedApiOrigin(originHeader: string | undefined, reqHostHeader: str
 const probeRateBuckets = new Map<string, number[]>();
 const monitorRateBuckets = new Map<string, number[]>();
 const downloadRateBuckets = new Map<string, number[]>();
+const workspaceRateBuckets = new Map<string, number[]>();
+const packetsRateBuckets = new Map<string, number[]>();
+const authRateBuckets = new Map<string, number[]>();
 const PROBE_RATE_WINDOW_MS = 60_000;
 const PROBE_RATE_MAX = 30;
 const MONITOR_RATE_MAX = 60;
 const DOWNLOAD_RATE_MAX = 12;
+const WORKSPACE_RATE_MAX = 45;
+const PACKETS_RATE_MAX = 20;
+const AUTH_RATE_MAX = 5;
 let activeHeavyScanCount = 0;
 let activeMonitorSweepCount = 0;
 let activeDownloadCount = 0;
+let activeSnmpSweepCount = 0;
+
+// ---------------------------------------------------------------------------
+// Optional Server-Side Admin Passcode Auth (enabled when FYXOR_ADMIN_PASSWORD is set)
+// ---------------------------------------------------------------------------
+
+const ADMIN_PASSCODE_RAW = (process.env.FYXOR_ADMIN_PASSWORD ?? '').trim();
+const ADMIN_AUTH_ENABLED = ADMIN_PASSCODE_RAW.length > 0;
+const ADMIN_PASSCODE_SALT = ADMIN_AUTH_ENABLED ? crypto.randomBytes(16) : null;
+const ADMIN_PASSCODE_HASH =
+  ADMIN_AUTH_ENABLED && ADMIN_PASSCODE_SALT
+    ? crypto.scryptSync(ADMIN_PASSCODE_RAW, ADMIN_PASSCODE_SALT, 32)
+    : null;
+const SESSION_SIGNING_KEY = process.env.FYXOR_SESSION_SECRET?.trim()
+  ? crypto.createHash('sha256').update(process.env.FYXOR_SESSION_SECRET.trim()).digest()
+  : crypto.randomBytes(32);
+const SESSION_TTL_SEC = 12 * 60 * 60;
+const revokedSessionJtis = new Map<string, number>();
+const oneTimeTickets = new Map<string, { purpose: 'packets' | 'download'; expiresAt: number }>();
+
+function verifyAdminPasscode(candidate: string): boolean {
+  if (!ADMIN_AUTH_ENABLED || !ADMIN_PASSCODE_SALT || !ADMIN_PASSCODE_HASH) return false;
+  if (!candidate || candidate.length > 256) return false;
+  const derived = crypto.scryptSync(candidate, ADMIN_PASSCODE_SALT, 32);
+  return crypto.timingSafeEqual(derived, ADMIN_PASSCODE_HASH);
+}
+
+function issueAdminSessionToken(): { token: string; expiresInSec: number } {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    sub: 'admin',
+    jti: crypto.randomBytes(12).toString('hex'),
+    iat: nowSec,
+    exp: nowSec + SESSION_TTL_SEC,
+  };
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(body).digest('base64url');
+  return { token: `${body}.${sig}`, expiresInSec: SESSION_TTL_SEC };
+}
+
+function verifyAdminSessionToken(token: string | undefined): { jti: string; exp: number } | null {
+  if (!token || typeof token !== 'string' || token.length > 512) return null;
+  const dot = token.indexOf('.');
+  if (dot <= 0 || dot === token.length - 1) return null;
+  const body = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(body).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      sub?: unknown;
+      jti?: unknown;
+      exp?: unknown;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      parsed.sub !== 'admin' ||
+      typeof parsed.jti !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= nowSec
+    ) {
+      return null;
+    }
+    if (revokedSessionJtis.has(parsed.jti)) return null;
+    return { jti: parsed.jti, exp: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const auth = req.headers.authorization;
+  if (typeof auth !== 'string') return undefined;
+  const match = auth.match(/^Bearer\s+([A-Za-z0-9_.-]+)$/);
+  return match ? match[1] : undefined;
+}
+
+function issueOneTimeTicket(purpose: 'packets' | 'download'): string {
+  const now = Date.now();
+  for (const [key, meta] of oneTimeTickets.entries()) {
+    if (meta.expiresAt <= now) oneTimeTickets.delete(key);
+  }
+  if (oneTimeTickets.size >= 64) {
+    const oldest = oneTimeTickets.keys().next().value;
+    if (oldest !== undefined) oneTimeTickets.delete(oldest);
+  }
+  const ticket = crypto.randomBytes(24).toString('base64url');
+  oneTimeTickets.set(ticket, { purpose, expiresAt: now + 30_000 });
+  return ticket;
+}
+
+function consumeOneTimeTicket(ticket: unknown, expectedPurpose: 'packets' | 'download'): boolean {
+  if (typeof ticket !== 'string' || !ticket || ticket.length > 64) return false;
+  const entry = oneTimeTickets.get(ticket);
+  if (!entry) return false;
+  oneTimeTickets.delete(ticket);
+  return entry.purpose === expectedPurpose && entry.expiresAt > Date.now();
+}
 
 function getClientIpKey(req: Request): string {
   if (isCloudRuntime()) {
@@ -2023,6 +2140,18 @@ function checkMonitorRateLimit(req: Request): boolean {
 
 function checkDownloadRateLimit(req: Request): boolean {
   return checkBucketRateLimit(downloadRateBuckets, req, DOWNLOAD_RATE_MAX);
+}
+
+function checkWorkspaceRateLimit(req: Request): boolean {
+  return checkBucketRateLimit(workspaceRateBuckets, req, WORKSPACE_RATE_MAX);
+}
+
+function checkPacketsRateLimit(req: Request): boolean {
+  return checkBucketRateLimit(packetsRateBuckets, req, PACKETS_RATE_MAX);
+}
+
+function checkAuthRateLimit(req: Request): boolean {
+  return checkBucketRateLimit(authRateBuckets, req, AUTH_RATE_MAX);
 }
 
 function probeMonitorPort(
@@ -2197,21 +2326,24 @@ async function createServer() {
   const tlsOptions = await loadTlsConfig();
   const tlsEnabled = Boolean(tlsOptions);
   const httpServer = tlsOptions ? https.createServer(tlsOptions, app) : http.createServer(app);
+  app.use('/api/workspace', express.json({ limit: '2mb' }));
   app.use(express.json({ limit: '64kb' }));
 
-  // Baseline browser & API security headers (without X-Frame-Options so preview iframe continues working)
+  // Baseline browser & API security headers (iframe-compatible CSP without X-Frame-Options)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'self'; form-action 'self'");
     if (tlsEnabled && req.secure) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     }
     next();
   });
 
-  // Cross-site request & content-type guard on API routes
+  // Cross-site request, CORP, content-type, and optional admin auth guard on API routes
   app.use('/api', (req, res, next) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     const secFetchSite = req.headers['sec-fetch-site'];
     const isDownloadGet =
       req.method === 'GET' &&
@@ -2226,21 +2358,166 @@ async function createServer() {
       res.status(403).json({ error: 'Untrusted request origin.' });
       return;
     }
-    if (req.method === 'POST' && !req.is('application/json')) {
+    if ((req.method === 'POST' || req.method === 'PUT') && !req.is('application/json')) {
       res.status(415).json({ error: 'Requests must use Content-Type: application/json.' });
       return;
     }
+
+    if (ADMIN_AUTH_ENABLED) {
+      const isPublicAuthRoute =
+        (req.method === 'GET' && (req.path === '/health' || req.path === '/auth/status')) ||
+        (req.method === 'POST' && req.path === '/auth/login');
+
+      if (!isPublicAuthRoute) {
+        const bearerOk = verifyAdminSessionToken(extractBearerToken(req)) !== null;
+        const packetTicketOk =
+          req.method === 'GET' &&
+          req.path === '/packets/stream' &&
+          consumeOneTimeTicket(req.query.ticket, 'packets');
+        const downloadTicketOk =
+          isDownloadGet && consumeOneTimeTicket(req.query.ticket, 'download');
+
+        if (!bearerOk && !packetTicketOk && !downloadTicketOk) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(401).json({ error: 'Authentication required.', authRequired: true });
+          return;
+        }
+      }
+    }
+
     next();
   });
+
+  const workspaceStore = new WorkspaceStoreAndDaemon({
+    isCloudRuntime,
+    allowLocalLanScan: () => !isCloudRuntime(),
+    probeTargets: async (targets: DaemonProbeTarget[]): Promise<DaemonProbeOutcome[]> => {
+      const allowLocal = !isCloudRuntime();
+      const timeoutMs = allowLocal ? 650 : 1200;
+      const out: DaemonProbeOutcome[] = [];
+      for (const t of targets.slice(0, 64)) {
+        if (!t.host) {
+          out.push({ id: t.id, reachable: false, status: 'unknown', latencyMs: null, skippedReason: 'invalid_target' });
+          continue;
+        }
+        try {
+          const resolved = await resolveTarget(t.host, allowLocal);
+          const ports = t.ports.length > 0 ? t.ports.slice(0, 6) : [22, 53, 80, 443, 8080];
+          const httpsSet = new Set(t.httpsPorts);
+          const httpSet = new Set(t.httpPorts);
+          const checks = await Promise.all(
+            ports.map(async (port) => {
+              if (httpsSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, true, timeoutMs);
+              if (httpSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, false, timeoutMs);
+              const tcp = await probeMonitorPort(resolved.ip, port, timeoutMs);
+              return { ...tcp, httpStatus: null as number | null };
+            })
+          );
+          const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
+          const reachable = alive.length > 0;
+          const latencyMs = reachable
+            ? Math.round(Math.min(...alive.map((c) => c.latencyMs as number)) * 10) / 10
+            : null;
+          const hasHttpFail = checks.some((c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400);
+          const status: DaemonProbeOutcome['status'] = !reachable
+            ? 'down'
+            : hasHttpFail || (latencyMs !== null && latencyMs > t.degradedThresholdMs)
+              ? 'degraded'
+              : 'up';
+          out.push({ id: t.id, reachable, status, latencyMs });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Probe failed';
+          const isCloudPrivate = /private|loopback|reserved|cloud server/i.test(msg);
+          out.push({
+            id: t.id,
+            reachable: false,
+            status: isCloudPrivate ? 'unknown' : 'down',
+            latencyMs: null,
+            error: msg,
+            skippedReason: isCloudPrivate ? 'cloud_private_ip' : undefined,
+          });
+        }
+      }
+      return out;
+    },
+  });
+  await workspaceStore.init();
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.3.1',
+      version: '2.4.0',
       https: tlsEnabled,
-      features: ['3d-walk', 'glb-export', 'monitoring', 'packets', 'ssdp-mdns-lan', 'https'],
+      authRequired: ADMIN_AUTH_ENABLED,
+      features: [
+        '3d-walk',
+        'glb-export',
+        'monitoring',
+        'background-daemon',
+        'webhooks',
+        'packets',
+        'live-capture',
+        'ssdp-mdns-lan',
+        'snmp-lldp-cdp',
+        'https',
+      ],
     });
+  });
+
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authenticated =
+      !ADMIN_AUTH_ENABLED || verifyAdminSessionToken(extractBearerToken(req)) !== null;
+    res.json({
+      authRequired: ADMIN_AUTH_ENABLED,
+      authenticated,
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!ADMIN_AUTH_ENABLED) {
+      res.json({ authRequired: false, authenticated: true });
+      return;
+    }
+    if (!checkAuthRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many sign-in attempts. Wait one minute and try again.' });
+      return;
+    }
+    if (!isPlainObject(req.body) || typeof req.body.password !== 'string') {
+      res.status(400).json({ error: 'Passcode is required.' });
+      return;
+    }
+    if (!verifyAdminPasscode(req.body.password)) {
+      res.status(401).json({ error: 'Invalid server passcode.' });
+      return;
+    }
+    const session = issueAdminSessionToken();
+    res.json({
+      authenticated: true,
+      token: session.token,
+      expiresInSec: session.expiresInSec,
+    });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const verified = verifyAdminSessionToken(extractBearerToken(req));
+    if (verified) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const [jti, exp] of revokedSessionJtis.entries()) {
+        if (exp <= nowSec) revokedSessionJtis.delete(jti);
+      }
+      revokedSessionJtis.set(verified.jti, verified.exp);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/download/ticket', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ticket: issueOneTimeTicket('download') });
   });
 
   app.get('/api/capabilities', (req: Request, res: Response) => {
@@ -2257,6 +2534,7 @@ async function createServer() {
     'dist',
     'desktop',
     'public',
+    'server',
     'src',
     'index.html',
     'package.json',
@@ -2316,6 +2594,8 @@ async function createServer() {
       base === 'certs' ||
       base === 'ssl' ||
       base === 'tls' ||
+      base === 'workspace-store.json' ||
+      base === 'workspace-store.json.tmp' ||
       base === '.env' ||
       (base.startsWith('.env.') && base !== '.env.example') ||
       base === '.npmrc' ||
@@ -2334,7 +2614,8 @@ async function createServer() {
     out: Array<{ name: string; data: Buffer; mode: number; mtime: Date }>,
     budget: { totalBytes: number }
   ): Promise<void> {
-    const absPath = path.join(ROOT_DIR, relPath);
+    const absPath = path.resolve(ROOT_DIR, relPath);
+    if (absPath !== ROOT_DIR && !absPath.startsWith(ROOT_DIR + path.sep)) return;
     const stat = await fs.lstat(absPath);
     if (stat.isSymbolicLink()) return;
     const base = path.basename(relPath);
@@ -2480,11 +2761,18 @@ async function createServer() {
         '--exclude=release',
         '--exclude=dev-dist',
         '--exclude=.git',
+        '--exclude=certs',
+        '--exclude=ssl',
+        '--exclude=tls',
+        '--exclude=workspace-store.json',
+        '--exclude=workspace-store.json.tmp',
         '--exclude=.env',
         '--exclude=.env.local',
         '--exclude=.env.production',
         '--exclude=.env.development',
+        '--exclude=.env.staging',
         '--exclude=.env.test',
+        '--exclude=.env.secret',
         '--exclude=.npmrc',
         '--exclude=.pypirc',
         '--exclude=.DS_Store',
@@ -2493,6 +2781,9 @@ async function createServer() {
         '--exclude=*.log',
         '--exclude=*.pem',
         '--exclude=*.key',
+        '--exclude=*.crt',
+        '--exclude=*.cer',
+        '--exclude=*.der',
         '--exclude=*.p12',
         '--exclude=*.pfx',
         '--exclude=*.kdbx',
@@ -3017,6 +3308,311 @@ async function createServer() {
       });
     } finally {
       activeMonitorSweepCount = Math.max(0, activeMonitorSweepCount - 1);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Server-Side Workspace Persistence, Background Daemon & Webhook Alerts
+  // -------------------------------------------------------------------------
+
+  app.get('/api/workspace', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...workspaceStore.getState(),
+      cloudRuntime: isCloudRuntime(),
+    });
+  });
+
+  app.put('/api/workspace', async (req: Request, res: Response) => {
+    if (!checkWorkspaceRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Workspace sync rate limit reached. Please retry shortly.' });
+      return;
+    }
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
+    try {
+      const saved = await workspaceStore.saveWorkspace({
+        maps: req.body.maps,
+        activeMapId: req.body.activeMapId,
+        backgroundMonitor: req.body.backgroundMonitor,
+        alertChannels: req.body.alertChannels,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ...saved,
+        cloudRuntime: isCloudRuntime(),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to persist workspace on server.' });
+    }
+  });
+
+  app.post('/api/monitor/daemon/sweep', async (req: Request, res: Response) => {
+    if (isCloudRuntime()) {
+      res.status(403).json({ error: '24/7 background monitor daemon is available on self-hosted servers.' });
+      return;
+    }
+    if (!checkMonitorRateLimit(req)) {
+      res.status(429).json({ error: 'Rate limit reached. Try again shortly.' });
+      return;
+    }
+    await workspaceStore.runDaemonSweep();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...workspaceStore.getState(),
+      cloudRuntime: isCloudRuntime(),
+    });
+  });
+
+  app.delete('/api/monitor/daemon/events', async (req: Request, res: Response) => {
+    if (!checkWorkspaceRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Rate limit reached. Try again shortly.' });
+      return;
+    }
+    await workspaceStore.clearDaemonEvents();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/alerts/test', async (req: Request, res: Response) => {
+    if (isCloudRuntime()) {
+      res.status(403).json({ error: 'Webhook alert delivery is available on self-hosted servers.' });
+      return;
+    }
+    if (!checkProbeRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many alert tests. Please wait a minute.' });
+      return;
+    }
+    if (!isPlainObject(req.body) || typeof req.body.channelId !== 'string') {
+      res.status(400).json({ error: 'Provide a valid channelId.' });
+      return;
+    }
+    const result = await workspaceStore.sendTestAlert(req.body.channelId.trim().slice(0, 64));
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // -------------------------------------------------------------------------
+  // SNMPv2c / LLDP / CDP / BRIDGE-MIB Layer-2 Discovery
+  // -------------------------------------------------------------------------
+
+  app.post('/api/probe/snmp', async (req: Request, res: Response) => {
+    if (!isLocalScanPermitted(req)) {
+      res.status(403).json({
+        error: 'SNMP / LLDP / CDP switch discovery requires a local FyxOr NetMap server on your LAN.',
+      });
+      return;
+    }
+    if (!checkProbeRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'SNMP discovery rate limit reached. Please wait a minute.' });
+      return;
+    }
+    if (activeSnmpSweepCount >= 2) {
+      res.status(429).json({ error: 'An SNMP discovery sweep is already running. Please wait a moment.' });
+      return;
+    }
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
+
+    const rawTarget = typeof req.body.target === 'string' ? req.body.target.trim().slice(0, 1024) : '';
+    const community =
+      typeof req.body.community === 'string' && req.body.community.trim()
+        ? req.body.community.trim().slice(0, 64)
+        : 'public';
+    if (!/^[\x20-\x7e]{1,64}$/.test(community)) {
+      res.status(400).json({ error: 'SNMP community string must contain printable ASCII characters only.' });
+      return;
+    }
+
+    const portRaw = Number(req.body.port ?? 161);
+    const snmpPort = Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 161;
+
+    const targetIps: string[] = [];
+    const tokens = rawTarget
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 64);
+
+    for (const token of tokens) {
+      const cidrMatch = token.match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+      if (cidrMatch) {
+        const baseIp = cidrMatch[1];
+        const prefix = Number(cidrMatch[2]);
+        if (!net.isIPv4(baseIp) || prefix < 24 || prefix > 32) {
+          res.status(400).json({ error: 'SNMP CIDR target must be IPv4 between /24 and /32.' });
+          return;
+        }
+        const parts = baseIp.split('.').map(Number);
+        const baseInt = (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
+        const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+        const network = (baseInt & mask) >>> 0;
+        const hostCount = Math.min(64, Math.max(1, (1 << (32 - prefix)) - (prefix <= 30 ? 2 : 0)));
+        const startOffset = prefix <= 30 ? 1 : 0;
+        for (let i = 0; i < hostCount; i++) {
+          const ipInt = (network + startOffset + i) >>> 0;
+          const ipStr = `${(ipInt >>> 24) & 255}.${(ipInt >>> 16) & 255}.${(ipInt >>> 8) & 255}.${ipInt & 255}`;
+          if (!isMetadataOrUnsafeIp(ipStr)) targetIps.push(ipStr);
+        }
+      } else if (net.isIPv4(token)) {
+        if (isMetadataOrUnsafeIp(token)) {
+          res.status(400).json({ error: 'Link-local metadata and multicast IPs cannot be queried.' });
+          return;
+        }
+        targetIps.push(token);
+      } else {
+        res.status(400).json({ error: `Invalid SNMP target "${token}". Enter an IPv4 address, list, or /24-/30 CIDR.` });
+        return;
+      }
+    }
+
+    const uniqueIps = Array.from(new Set(targetIps)).slice(0, 64);
+    if (uniqueIps.length === 0) {
+      res.status(400).json({ error: 'Enter at least one valid IPv4 switch/router address or subnet.' });
+      return;
+    }
+
+    activeSnmpSweepCount += 1;
+    try {
+      res.setTimeout(0);
+      const sweep = await runSnmpSweep(uniqueIps, community, snmpPort, 1500);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(sweep);
+    } catch {
+      res.status(500).json({ error: 'SNMP discovery sweep failed.' });
+    } finally {
+      activeSnmpSweepCount = Math.max(0, activeSnmpSweepCount - 1);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Live NIC Packet Capture (tcpdump SSE stream)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/packets/capabilities', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkPacketsRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many packet capability checks. Please wait a moment.' });
+      return;
+    }
+    if (!isLocalScanPermitted(req)) {
+      res.json({
+        available: false,
+        binary: null,
+        canCapture: false,
+        reason: 'Live NIC packet capture is available on a self-hosted Linux FyxOr NetMap server.',
+        interfaces: [],
+      });
+      return;
+    }
+    const force = req.query.refresh === '1';
+    const cap = await probeLiveCaptureCapability(force);
+    res.json(cap);
+  });
+
+  app.post('/api/packets/ticket', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isLocalScanPermitted(req)) {
+      res.status(403).json({ error: 'Live NIC packet capture is disabled in cloud preview mode.' });
+      return;
+    }
+    if (!checkPacketsRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many live capture requests. Please wait a moment.' });
+      return;
+    }
+    res.json({ ticket: issueOneTimeTicket('packets') });
+  });
+
+  app.get('/api/packets/stream', async (req: Request, res: Response) => {
+    if (!isLocalScanPermitted(req)) {
+      res.status(403).json({ error: 'Live NIC packet capture is disabled in cloud preview mode.' });
+      return;
+    }
+    if (!checkPacketsRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many live capture connection attempts. Please wait a minute.' });
+      return;
+    }
+
+    const iface = validateCaptureInterface(typeof req.query.iface === 'string' ? req.query.iface : 'any');
+    if (!iface) {
+      res.status(400).json({ error: 'Invalid network interface name.' });
+      return;
+    }
+
+    const preset = validateCapturePreset(typeof req.query.preset === 'string' ? req.query.preset : 'all');
+    const rawHost = typeof req.query.host === 'string' ? req.query.host.trim() : '';
+    if (rawHost && !net.isIPv4(rawHost)) {
+      res.status(400).json({ error: 'Host filter must be a valid IPv4 address.' });
+      return;
+    }
+    const hostFilter = rawHost || undefined;
+
+    const rawPortStr = typeof req.query.port === 'string' ? req.query.port.trim() : '';
+    let portFilter: number | undefined;
+    if (rawPortStr) {
+      const parsedPort = Number(rawPortStr);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        res.status(400).json({ error: 'Port filter must be a number between 1 and 65535.' });
+        return;
+      }
+      portFilter = parsedPort;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (eventName: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    try {
+      const handle = await startLivePacketCapture({
+        iface,
+        preset,
+        hostFilter,
+        portFilter,
+        onPacket: (packet) => sendEvent('packet', packet),
+        onStatus: (status) => {
+          sendEvent('status', status);
+          if (status.state === 'error' || status.state === 'closed') {
+            clearInterval(heartbeat);
+            if (!res.writableEnded) res.end();
+          }
+        },
+      });
+
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        handle.stop();
+      });
+    } catch (err) {
+      clearInterval(heartbeat);
+      sendEvent('status', {
+        state: 'error',
+        message: err instanceof Error ? err.message : 'Unable to start live packet capture.',
+      });
+      if (!res.writableEnded) res.end();
     }
   });
 

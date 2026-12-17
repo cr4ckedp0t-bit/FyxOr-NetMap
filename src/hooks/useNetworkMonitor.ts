@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiFetch } from '../utils/authClient';
 import type {
   CapabilitiesResponse,
   MonitorCheckResponse,
@@ -309,7 +310,7 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
 
   const refreshCapabilities = useCallback(async (): Promise<ProbeCapabilityMode> => {
     try {
-      const capRes = await fetch('/api/capabilities');
+      const capRes = await apiFetch('/api/capabilities');
       if (capRes.ok) {
         const cap = (await capRes.json()) as CapabilitiesResponse;
         if (cap.localLanScan) {
@@ -646,7 +647,7 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
         if (serverTargets.length > 0) {
           requests.push(
             (async () => {
-              const res = await fetch('/api/monitor/check', {
+              const res = await apiFetch('/api/monitor/check', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ targets: serverTargets }),

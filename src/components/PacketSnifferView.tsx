@@ -14,7 +14,11 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { TopologyMap } from '../types/network';
+import type {
+  LiveCaptureCapability,
+  LiveCaptureFilterPreset,
+  TopologyMap,
+} from '../types/network';
 import type {
   CapturedPacket,
   PacketProtocol,
@@ -22,6 +26,7 @@ import type {
   TrafficTalkerStat,
   TrafficTimelineBucket,
 } from '../types/packet';
+import type { PacketCaptureSource } from '../hooks/usePacketSniffer';
 import {
   exportPacketsAsJson,
   exportPacketsAsPcap,
@@ -34,10 +39,23 @@ interface PacketSnifferViewProps {
   packets: CapturedPacket[];
   timeline: TrafficTimelineBucket[];
   capturing: boolean;
+  captureSource: PacketCaptureSource;
+  liveCapability: LiveCaptureCapability | null;
+  liveInterface: string;
+  livePreset: LiveCaptureFilterPreset;
+  liveHostFilter: string;
+  livePortFilter: string;
+  liveStatusMessage: string | null;
   profile: TrafficProfile;
   speedMultiplier: 1 | 3 | 8;
   interfaceId: string;
   interfaces: Array<{ id: string; label: string; subnet: string | null }>;
+  onChangeCaptureSource: (source: PacketCaptureSource) => void;
+  onChangeLiveInterface: (iface: string) => void;
+  onChangeLivePreset: (preset: LiveCaptureFilterPreset) => void;
+  onChangeLiveHostFilter: (host: string) => void;
+  onChangeLivePortFilter: (port: string) => void;
+  onRefreshLiveCapability: () => void;
   onChangeProfile: (profile: TrafficProfile) => void;
   onChangeSpeed: (speed: 1 | 3 | 8) => void;
   onChangeInterface: (id: string) => void;
@@ -202,10 +220,23 @@ export function PacketSnifferView({
   packets,
   timeline,
   capturing,
+  captureSource,
+  liveCapability,
+  liveInterface,
+  livePreset,
+  liveHostFilter,
+  livePortFilter,
+  liveStatusMessage,
   profile,
   speedMultiplier,
   interfaceId,
   interfaces,
+  onChangeCaptureSource,
+  onChangeLiveInterface,
+  onChangeLivePreset,
+  onChangeLiveHostFilter,
+  onChangeLivePortFilter,
+  onRefreshLiveCapability,
   onChangeProfile,
   onChangeSpeed,
   onChangeInterface,
@@ -398,15 +429,41 @@ export function PacketSnifferView({
             Packet Sniffer &amp; Traffic Analysis
           </h1>
           <p className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono tabular-nums truncate">
-            {map.name} · {activeInterfaceObj?.label ?? 'All segments'} · {packets.length} captured ({filteredPackets.length} shown)
+            {map.name} · {captureSource === 'live' ? `Live NIC (${liveInterface})` : (activeInterfaceObj?.label ?? 'All segments')} · {packets.length} captured ({filteredPackets.length} shown)
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-neutral-800 p-0.5 bg-white dark:bg-neutral-950">
+            <button
+              type="button"
+              onClick={() => onChangeCaptureSource('live')}
+              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                captureSource === 'live'
+                  ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-black'
+                  : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
+              }`}
+            >
+              Live NIC
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeCaptureSource('simulated')}
+              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                captureSource === 'simulated'
+                  ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                  : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
+              }`}
+            >
+              Simulated
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={onToggleCapturing}
-            className={`px-2.5 py-1 text-[11px] font-medium rounded-md inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+            disabled={captureSource === 'live' && (!liveCapability || !liveCapability.canCapture)}
+            className={`px-2.5 py-1 text-[11px] font-medium rounded-md inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap ${
               capturing
                 ? 'bg-amber-500 text-black hover:bg-amber-400'
                 : 'bg-slate-900 text-white hover:bg-slate-800 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400'
@@ -416,14 +473,16 @@ export function PacketSnifferView({
             {capturing ? 'Pause' : 'Start'}
           </button>
 
-          <button
-            type="button"
-            onClick={() => onCaptureBurst(15)}
-            className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-neutral-900 inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Zap className="w-3 h-3 text-cyan-600 dark:text-cyan-400" />
-            +15 Burst
-          </button>
+          {captureSource === 'simulated' && (
+            <button
+              type="button"
+              onClick={() => onCaptureBurst(15)}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-neutral-900 inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Zap className="w-3 h-3 text-cyan-600 dark:text-cyan-400" />
+              +15 Burst
+            </button>
+          )}
 
           <button
             type="button"
@@ -461,52 +520,120 @@ export function PacketSnifferView({
       <section className="shrink-0 bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-lg p-2 flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
-              <span className="font-medium text-slate-700 dark:text-zinc-300">Interface</span>
-              <select
-                value={interfaceId}
-                onChange={(e) => onChangeInterface(e.target.value)}
-                className="px-2 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-cyan-500"
-              >
-                {interfaces.map((iface) => (
-                  <option key={iface.id} value={iface.id}>
-                    {iface.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {captureSource === 'simulated' ? (
+              <>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                  <span className="font-medium text-slate-700 dark:text-zinc-300">Interface</span>
+                  <select
+                    value={interfaceId}
+                    onChange={(e) => onChangeInterface(e.target.value)}
+                    className="px-2 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  >
+                    {interfaces.map((iface) => (
+                      <option key={iface.id} value={iface.id}>
+                        {iface.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-            <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
-              <span className="font-medium text-slate-700 dark:text-zinc-300">Traffic Mix</span>
-              <select
-                value={profile}
-                onChange={(e) => onChangeProfile(e.target.value as TrafficProfile)}
-                className="px-2 py-1 text-[11px] rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-cyan-500"
-              >
-                <option value="normal">Normal Enterprise Mix</option>
-                <option value="web_burst">Web &amp; TLSv1.3 Burst</option>
-                <option value="east_west">East-West DB &amp; Control</option>
-                <option value="anomaly_scan">Anomaly &amp; Port Scan</option>
-              </select>
-            </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                  <span className="font-medium text-slate-700 dark:text-zinc-300">Traffic Mix</span>
+                  <select
+                    value={profile}
+                    onChange={(e) => onChangeProfile(e.target.value as TrafficProfile)}
+                    className="px-2 py-1 text-[11px] rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  >
+                    <option value="normal">Normal Enterprise Mix</option>
+                    <option value="web_burst">Web &amp; TLSv1.3 Burst</option>
+                    <option value="east_west">East-West DB &amp; Control</option>
+                    <option value="anomaly_scan">Anomaly &amp; Port Scan</option>
+                  </select>
+                </label>
 
-            <div className="flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-neutral-800 p-0.5 bg-slate-50 dark:bg-neutral-900">
-              <span className="px-1.5 text-[10px] font-medium text-slate-500 dark:text-zinc-400">Rate</span>
-              {([1, 3, 8] as const).map((spd) => (
+                <div className="flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-neutral-800 p-0.5 bg-slate-50 dark:bg-neutral-900">
+                  <span className="px-1.5 text-[10px] font-medium text-slate-500 dark:text-zinc-400">Rate</span>
+                  {([1, 3, 8] as const).map((spd) => (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => onChangeSpeed(spd)}
+                      className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors cursor-pointer ${
+                        speedMultiplier === spd
+                          ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black font-semibold'
+                          : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
+                      }`}
+                    >
+                      {spd}x
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                  <span className="font-medium text-slate-700 dark:text-zinc-300">Host NIC</span>
+                  <select
+                    value={liveInterface}
+                    onChange={(e) => onChangeLiveInterface(e.target.value)}
+                    disabled={capturing}
+                    className="px-2 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 disabled:opacity-50 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  >
+                    <option value="any">any (All NICs)</option>
+                    {(liveCapability?.interfaces ?? []).map((iface) => (
+                      <option key={iface.name} value={iface.name}>
+                        {iface.name} ({iface.address})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                  <span className="font-medium text-slate-700 dark:text-zinc-300">BPF Preset</span>
+                  <select
+                    value={livePreset}
+                    onChange={(e) => onChangeLivePreset(e.target.value as LiveCaptureFilterPreset)}
+                    disabled={capturing}
+                    className="px-2 py-1 text-[11px] rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 disabled:opacity-50 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  >
+                    <option value="all">All Traffic</option>
+                    <option value="tcp">TCP Only</option>
+                    <option value="udp">UDP Only</option>
+                    <option value="dns">DNS (53)</option>
+                    <option value="http_https">HTTP / HTTPS</option>
+                    <option value="ssh">SSH (22)</option>
+                    <option value="icmp_arp">ICMP &amp; ARP</option>
+                    <option value="snmp">SNMP (161/162)</option>
+                  </select>
+                </label>
+
+                <input
+                  type="text"
+                  value={liveHostFilter}
+                  onChange={(e) => onChangeLiveHostFilter(e.target.value)}
+                  disabled={capturing}
+                  placeholder="Host IPv4 (optional)"
+                  className="w-36 px-2 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 disabled:opacity-50 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                />
+
+                <input
+                  type="text"
+                  value={livePortFilter}
+                  onChange={(e) => onChangeLivePortFilter(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
+                  disabled={capturing}
+                  placeholder="Port"
+                  className="w-16 px-2 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 disabled:opacity-50 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                />
+
                 <button
-                  key={spd}
                   type="button"
-                  onClick={() => onChangeSpeed(spd)}
-                  className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors cursor-pointer ${
-                    speedMultiplier === spd
-                      ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black font-semibold'
-                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
-                  }`}
+                  onClick={onRefreshLiveCapability}
+                  className="px-2 py-1 text-[11px] rounded-md border border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-neutral-900 cursor-pointer whitespace-nowrap"
                 >
-                  {spd}x
+                  Re-check NIC
                 </button>
-              ))}
-            </div>
+              </>
+            )}
           </div>
 
           <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-300 cursor-pointer select-none whitespace-nowrap">
@@ -519,6 +646,14 @@ export function PacketSnifferView({
             Auto-scroll live tail
           </label>
         </div>
+
+        {captureSource === 'live' && (liveStatusMessage || (liveCapability && !liveCapability.canCapture)) && (
+          <div className="px-2 py-1 rounded border border-amber-500/30 bg-amber-500/5 text-[11px] font-mono text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+            <span className="truncate">
+              {liveStatusMessage || liveCapability?.reason}
+            </span>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="relative flex-1 min-w-[220px]">

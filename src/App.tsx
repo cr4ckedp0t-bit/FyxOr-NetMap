@@ -1,6 +1,16 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PRESET_TOPOLOGIES } from './data/presets';
-import type { LayoutMode, NetworkLink, NetworkNode, TopologyMap } from './types/network';
+import type {
+  AlertChannel,
+  BackgroundMonitorConfig,
+  DaemonStatusSnapshot,
+  LayoutMode,
+  MonitorEvent,
+  NetworkLink,
+  NetworkNode,
+  ServerWorkspaceResponse,
+  TopologyMap,
+} from './types/network';
 import { applyTopologyLayout, resolveChipOverlaps } from './utils/layouts';
 import { TopBar, type WorkspaceView } from './components/TopBar';
 import { TopologyCanvas } from './components/TopologyCanvas';
@@ -20,6 +30,7 @@ import { OfflineBanner } from './components/PWAInstallButton';
 import { useNetworkMonitor } from './hooks/useNetworkMonitor';
 import { usePacketSniffer } from './hooks/usePacketSniffer';
 import { sanitizeImportedTopology } from './utils/parsers';
+import { apiFetch, onUnauthorized, setAuthToken } from './utils/authClient';
 
 const STORAGE_KEY = 'fyxor_netmap_workspace_v2';
 const LEGACY_STORAGE_KEY = 'fyxor_netmap_workspace_v1';
@@ -92,6 +103,23 @@ export default function App() {
     const saved = localStorage.getItem(THEME_KEY);
     return saved ? saved === 'dark' : true;
   });
+  const [backgroundMonitor, setBackgroundMonitor] = useState<BackgroundMonitorConfig>({
+    enabled: false,
+    mapId: null,
+    intervalSec: 60,
+    defaultThresholdMs: 50,
+    alertOnRecovery: true,
+  });
+  const [alertChannels, setAlertChannels] = useState<AlertChannel[]>([]);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatusSnapshot | null>(null);
+  const [daemonEvents, setDaemonEvents] = useState<MonitorEvent[]>([]);
+  const [cloudRuntime, setCloudRuntime] = useState<boolean>(false);
+  const [serverSyncedAt, setServerSyncedAt] = useState<string | null>(null);
+  const [authLocked, setAuthLocked] = useState<boolean>(false);
+  const [passcodeInput, setPasscodeInput] = useState<string>('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+  const serverHydratedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -105,6 +133,178 @@ export default function App() {
       // ignore storage quota failures
     }
   }, [maps]);
+
+  useEffect(() => {
+    return onUnauthorized(() => {
+      setAuthLocked(true);
+    });
+  }, []);
+
+  const hydrateWorkspaceFromServer = useCallback(async () => {
+    try {
+      const statusRes = await apiFetch('/api/auth/status', { cache: 'no-store' });
+      if (statusRes.ok) {
+        const statusData = (await statusRes.json()) as {
+          authRequired?: boolean;
+          authenticated?: boolean;
+        };
+        if (statusData.authRequired && !statusData.authenticated) {
+          setAuthLocked(true);
+          return;
+        }
+        setAuthLocked(false);
+      }
+
+      const res = await apiFetch('/api/workspace', { cache: 'no-store' });
+      if (!res.ok) {
+        serverHydratedRef.current = true;
+        return;
+      }
+      const data = (await res.json()) as ServerWorkspaceResponse;
+      setCloudRuntime(Boolean(data.cloudRuntime));
+      if (data.backgroundMonitor) setBackgroundMonitor(data.backgroundMonitor);
+      if (Array.isArray(data.alertChannels)) setAlertChannels(data.alertChannels);
+      if (data.daemonStatus) setDaemonStatus(data.daemonStatus);
+      if (Array.isArray(data.daemonEvents)) setDaemonEvents(data.daemonEvents);
+      if (data.updatedAt) setServerSyncedAt(data.updatedAt);
+
+      const serverMaps = sanitizeStoredMaps(data.maps);
+      if (serverMaps.length > 0) {
+        setMaps(serverMaps);
+        if (data.activeMapId && serverMaps.some((m) => m.id === data.activeMapId)) {
+          setActiveMapId(data.activeMapId);
+        }
+      }
+    } catch {
+      // Offline or unavailable: continue using localStorage cache
+    } finally {
+      serverHydratedRef.current = true;
+    }
+  }, []);
+
+  // Hydrate maps, background monitor config, and alert channels from server storage on startup
+  useEffect(() => {
+    void hydrateWorkspaceFromServer();
+  }, [hydrateWorkspaceFromServer]);
+
+  const handleUnlockServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passcodeInput.trim() || authSubmitting) return;
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: passcodeInput }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        setAuthError(data.error ?? 'Invalid passcode.');
+        return;
+      }
+      setAuthToken(data.token);
+      setPasscodeInput('');
+      setAuthLocked(false);
+      await hydrateWorkspaceFromServer();
+    } catch {
+      setAuthError('Unable to reach FyxOr NetMap server.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Debounced auto-sync of saved maps and activeMapId to server disk
+  useEffect(() => {
+    if (!serverHydratedRef.current || authLocked) return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await apiFetch('/api/workspace', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ maps, activeMapId }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as ServerWorkspaceResponse;
+            if (data.updatedAt) setServerSyncedAt(data.updatedAt);
+            if (data.daemonStatus) setDaemonStatus(data.daemonStatus);
+          }
+        } catch {
+          // Offline fallback handled by localStorage
+        }
+      })();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [maps, activeMapId, authLocked]);
+
+  const handleSaveDaemonAndAlerts = useCallback(
+    async (bg: BackgroundMonitorConfig, channels: AlertChannel[]): Promise<boolean> => {
+      try {
+        const res = await apiFetch('/api/workspace', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            maps,
+            activeMapId,
+            backgroundMonitor: bg,
+            alertChannels: channels,
+          }),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json()) as ServerWorkspaceResponse;
+        setBackgroundMonitor(data.backgroundMonitor);
+        setAlertChannels(data.alertChannels);
+        setDaemonStatus(data.daemonStatus);
+        setDaemonEvents(data.daemonEvents ?? []);
+        if (data.updatedAt) setServerSyncedAt(data.updatedAt);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [maps, activeMapId]
+  );
+
+  const handleTriggerDaemonSweep = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/monitor/daemon/sweep', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as ServerWorkspaceResponse;
+        setDaemonStatus(data.daemonStatus);
+        setDaemonEvents(data.daemonEvents ?? []);
+        const updatedMaps = sanitizeStoredMaps(data.maps);
+        if (updatedMaps.length > 0) setMaps(updatedMaps);
+        if (data.updatedAt) setServerSyncedAt(data.updatedAt);
+      }
+    } catch {
+      // ignore network error
+    }
+  }, []);
+
+  const handleTestAlertChannel = useCallback(
+    async (channelId: string): Promise<{ ok: boolean; detail: string }> => {
+      try {
+        const res = await apiFetch('/api/alerts/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channelId }),
+        });
+        const data = (await res.json()) as { ok?: boolean; detail?: string; error?: string };
+        return {
+          ok: Boolean(res.ok && data.ok),
+          detail: data.detail ?? data.error ?? `HTTP ${res.status}`,
+        };
+      } catch {
+        return { ok: false, detail: 'Network error sending test alert.' };
+      }
+    },
+    []
+  );
 
   const activeMap = useMemo(
     () => maps.find((m) => m.id === activeMapId) ?? maps[0],
@@ -141,6 +341,25 @@ export default function App() {
       ).length,
     [activeMap.nodes]
   );
+
+  const combinedMonitorEvents = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: MonitorEvent[] = [];
+    for (const evt of [...daemonEvents, ...monitor.events]) {
+      if (seen.has(evt.id)) continue;
+      seen.add(evt.id);
+      merged.push(evt);
+    }
+    return merged
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .slice(0, 200);
+  }, [daemonEvents, monitor.events]);
+
+  const handleClearAllMonitorEvents = useCallback(() => {
+    monitor.clearEvents();
+    setDaemonEvents([]);
+    void apiFetch('/api/monitor/daemon/events', { method: 'DELETE' }).catch(() => {});
+  }, [monitor]);
 
   const selectedNode = useMemo(
     () => activeMap.nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -519,25 +738,34 @@ export default function App() {
         {activeView === 'monitor' && (
           <MonitorView
             map={activeMap}
+            maps={maps}
             config={monitor.config}
-            events={monitor.events}
+            events={combinedMonitorEvents}
             checking={monitor.checking}
             checkingNodeIds={monitor.checkingNodeIds}
             lastSweepAt={monitor.lastSweepAt}
             lastSweepDurationMs={monitor.lastSweepDurationMs}
             probeCapability={monitor.probeCapability}
             sweepNotice={monitor.sweepNotice}
+            backgroundMonitor={backgroundMonitor}
+            alertChannels={alertChannels}
+            daemonStatus={daemonStatus}
+            cloudRuntime={cloudRuntime}
+            serverSyncedAt={serverSyncedAt}
             onUpdateConfig={monitor.setConfig}
             onRunSweep={() => void monitor.runMonitorSweep()}
             onCheckSingleNode={(id) => void monitor.checkSingleNode(id)}
             onUpdateNode={handleUpdateNode}
-            onClearEvents={monitor.clearEvents}
+            onClearEvents={handleClearAllMonitorEvents}
             onInspectNode={(id) => {
               setSelectedNodeId(id);
               setSelectedLinkId(null);
               setActiveView('topology');
             }}
             onJumpToDiscover={() => setActiveView('discover')}
+            onSaveDaemonAndAlerts={handleSaveDaemonAndAlerts}
+            onTriggerDaemonSweep={handleTriggerDaemonSweep}
+            onTestAlertChannel={handleTestAlertChannel}
           />
         )}
 
@@ -547,10 +775,23 @@ export default function App() {
             packets={packetSniffer.packets}
             timeline={packetSniffer.timeline}
             capturing={packetSniffer.capturing}
+            captureSource={packetSniffer.captureSource}
+            liveCapability={packetSniffer.liveCapability}
+            liveInterface={packetSniffer.liveInterface}
+            livePreset={packetSniffer.livePreset}
+            liveHostFilter={packetSniffer.liveHostFilter}
+            livePortFilter={packetSniffer.livePortFilter}
+            liveStatusMessage={packetSniffer.liveStatusMessage}
             profile={packetSniffer.profile}
             speedMultiplier={packetSniffer.speedMultiplier}
             interfaceId={packetSniffer.interfaceId}
             interfaces={packetSniffer.interfaces}
+            onChangeCaptureSource={packetSniffer.setCaptureSource}
+            onChangeLiveInterface={packetSniffer.setLiveInterface}
+            onChangeLivePreset={packetSniffer.setLivePreset}
+            onChangeLiveHostFilter={packetSniffer.setLiveHostFilter}
+            onChangeLivePortFilter={packetSniffer.setLivePortFilter}
+            onRefreshLiveCapability={() => void packetSniffer.refreshLiveCapability()}
             onChangeProfile={packetSniffer.setProfile}
             onChangeSpeed={packetSniffer.setSpeedMultiplier}
             onChangeInterface={packetSniffer.setInterfaceId}
@@ -581,7 +822,10 @@ export default function App() {
         )}
 
         {activeView === 'discover' && (
-          <DiscoveryView onCommitDiscovered={handleCommitNodesAndLinks} />
+          <DiscoveryView
+            existingNodes={activeMap.nodes}
+            onCommitDiscovered={handleCommitNodesAndLinks}
+          />
         )}
 
         {activeView === 'import' && (
@@ -604,6 +848,50 @@ export default function App() {
           onClose={() => setShowExport(false)}
           onResetWorkspace={handleResetWorkspace}
         />
+      )}
+
+      {authLocked && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleUnlockServer}
+            className="w-full max-w-sm rounded-xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-2xl p-6 space-y-4"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                FyxOr NetMap Server Locked
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
+                Enter the server passcode configured in <span className="font-mono">FYXOR_ADMIN_PASSWORD</span> to access saved maps, SNMP discovery, and live packet capture.
+              </p>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                Server Passcode
+              </label>
+              <input
+                type="password"
+                autoFocus
+                autoComplete="current-password"
+                value={passcodeInput}
+                onChange={(e) => setPasscodeInput(e.target.value)}
+                placeholder="Enter passcode..."
+                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-sm text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+              />
+            </div>
+            {authError && (
+              <div className="text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-md px-3 py-2">
+                {authError}
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={authSubmitting || !passcodeInput.trim()}
+              className="w-full h-9 rounded-lg bg-slate-900 dark:bg-cyan-500 text-white dark:text-black text-xs font-semibold hover:bg-slate-800 dark:hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
+            >
+              {authSubmitting ? 'Verifying...' : 'Unlock Server'}
+            </button>
+          </form>
+        </div>
       )}
 
       <OfflineBanner />

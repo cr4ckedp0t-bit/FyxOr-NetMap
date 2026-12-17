@@ -120,10 +120,11 @@ export default defineConfig(() => {
             await esbuildBuild({
               entryPoints: [serverTs],
               outfile: path.resolve(distDir, 'server.mjs'),
-              bundle: false,
+              bundle: true,
+              packages: 'external',
               format: 'esm',
               platform: 'node',
-              target: 'node20',
+              target: 'node18',
             });
           }
         },

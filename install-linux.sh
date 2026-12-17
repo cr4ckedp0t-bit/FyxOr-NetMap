@@ -332,10 +332,21 @@ Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=${PORT}
 Environment=FYXOR_ALLOW_LOCAL_SCAN=true
+# Optional: uncomment to require a browser passcode on your LAN server
+# Environment=FYXOR_ADMIN_PASSWORD=your-strong-passcode
 ${TLS_ENV_LINES}
 ExecStart=${NODE_BIN} ${APP_DIR}/dist/server.mjs
 Restart=on-failure
 RestartSec=3
+# Systemd hardening (NoNewPrivileges is intentionally omitted so tcpdump setcap works)
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -346,15 +357,16 @@ SVCEOF
   sudo systemctl restart fyxor-netmap
   FIRST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
   echo ""
-  echo "FyxOr NetMap v2.3.1 headless server is running!"
+  echo "FyxOr NetMap v2.4.0 headless server is running!"
   echo "  - Open in any LAN browser: ${SCHEME}://${FIRST_IP:-<server-ip>}:${PORT}"
   if [ "${WITH_HTTPS}" -eq 1 ]; then
     echo "  - TLS certificate: ${CERT_FILE}"
     echo "  - Tip: import server.crt into your browser/OS trust store to remove self-signed warnings."
   fi
+  echo "  - Optional live NIC capture: sudo apt-get install -y tcpdump && sudo setcap cap_net_raw,cap_net_admin=eip \$(command -v tcpdump)"
 else
   echo ""
-  echo "FyxOr NetMap v2.3.1 installed successfully!"
+  echo "FyxOr NetMap v2.4.0 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then
