@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  BarChart3,
   Bell,
   Pause,
   Play,
@@ -11,6 +12,7 @@ import {
   Search,
   Send,
   Server,
+  Shield,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -22,9 +24,15 @@ import type {
   MonitorEvent,
   MonitorSeverity,
   NetworkNode,
+  NodeMetricsSummary,
   NodeStatus,
   ServiceCheckMode,
   ServicePort,
+  SnmpAuthProtocol,
+  SnmpSecurityLevel,
+  SnmpTelemetryConfig,
+  SnmpTelemetrySavePayload,
+  SnmpVersion,
   TopologyMap,
 } from '../types/network';
 import type { ProbeCapabilityMode } from '../hooks/useNetworkMonitor';
@@ -32,7 +40,9 @@ import {
   isPrivateOrLocalTarget,
   resolveEffectiveServiceMode,
 } from '../hooks/useNetworkMonitor';
+import { apiFetch } from '../utils/authClient';
 import { DeviceIcon, ROLE_CHIP_STYLES, STATUS_META } from './DeviceIcon';
+import { MetricsHistoryPanel } from './MetricsHistoryPanel';
 
 interface MonitorViewProps {
   map: TopologyMap;
@@ -46,6 +56,7 @@ interface MonitorViewProps {
   probeCapability: ProbeCapabilityMode;
   sweepNotice: string | null;
   backgroundMonitor: BackgroundMonitorConfig;
+  snmpTelemetry: SnmpTelemetryConfig;
   alertChannels: AlertChannel[];
   daemonStatus: DaemonStatusSnapshot | null;
   cloudRuntime: boolean;
@@ -59,7 +70,8 @@ interface MonitorViewProps {
   onJumpToDiscover: () => void;
   onSaveDaemonAndAlerts: (
     bg: BackgroundMonitorConfig,
-    channels: AlertChannel[]
+    channels: AlertChannel[],
+    snmp: SnmpTelemetrySavePayload
   ) => Promise<boolean>;
   onTriggerDaemonSweep: () => Promise<void>;
   onTestAlertChannel: (
@@ -183,6 +195,7 @@ export function MonitorView({
   probeCapability,
   sweepNotice,
   backgroundMonitor,
+  snmpTelemetry,
   alertChannels,
   daemonStatus,
   cloudRuntime,
@@ -198,15 +211,30 @@ export function MonitorView({
   onTriggerDaemonSweep,
   onTestAlertChannel,
 }: MonitorViewProps) {
-  const [activeTab, setActiveTab] = useState<'hosts' | 'services' | 'alerts'>('hosts');
+  const [activeTab, setActiveTab] = useState<'hosts' | 'services' | 'history' | 'alerts'>('hosts');
+  const [selectedHistoryNodeId, setSelectedHistoryNodeId] = useState<string | null>(null);
+  const [metricsSummaryByNode, setMetricsSummaryByNode] = useState<Record<string, NodeMetricsSummary>>({});
+  const [metricsRefreshNonce, setMetricsRefreshNonce] = useState(0);
   const [query, setQuery] = useState('');
   const [hostFilter, setHostFilter] = useState<'all' | 'issues' | NodeStatus>('all');
   const [serviceFilter, setServiceFilter] = useState<'all' | 'issues' | 'open' | 'closed'>('all');
   const [eventScope, setEventScope] = useState<'map' | 'all'>('map');
   const [severityFilter, setSeverityFilter] = useState<'all' | MonitorSeverity>('all');
 
-  // Draft state for server background daemon & webhook channels
+  // Draft state for server background daemon, SNMP telemetry & webhook channels
   const [draftBg, setDraftBg] = useState<BackgroundMonitorConfig>(backgroundMonitor);
+  const [draftSnmp, setDraftSnmp] = useState<SnmpTelemetrySavePayload>({
+    enabled: snmpTelemetry.enabled,
+    version: snmpTelemetry.version,
+    port: snmpTelemetry.port,
+    username: snmpTelemetry.username,
+    securityLevel: snmpTelemetry.securityLevel,
+    authProtocol: snmpTelemetry.authProtocol,
+    privProtocol: snmpTelemetry.privProtocol,
+    community: '',
+    authPassword: '',
+    privPassword: '',
+  });
   const [draftChannels, setDraftChannels] = useState<AlertChannel[]>(alertChannels);
   const [savingAlerts, setSavingAlerts] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
@@ -219,8 +247,43 @@ export function MonitorView({
   }, [backgroundMonitor]);
 
   useEffect(() => {
+    setDraftSnmp((prev) => ({
+      ...prev,
+      enabled: snmpTelemetry.enabled,
+      version: snmpTelemetry.version,
+      port: snmpTelemetry.port,
+      username: snmpTelemetry.username,
+      securityLevel: snmpTelemetry.securityLevel,
+      authProtocol: snmpTelemetry.authProtocol,
+      privProtocol: snmpTelemetry.privProtocol,
+    }));
+  }, [snmpTelemetry]);
+
+  useEffect(() => {
     setDraftChannels(alertChannels);
   }, [alertChannels]);
+
+  const fetchMetricsSummary = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/metrics/summary', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { nodes?: NodeMetricsSummary[] };
+      if (Array.isArray(data.nodes)) {
+        const next: Record<string, NodeMetricsSummary> = {};
+        for (const item of data.nodes) {
+          next[item.nodeId] = item;
+        }
+        setMetricsSummaryByNode(next);
+      }
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchMetricsSummary();
+    setMetricsRefreshNonce((n) => n + 1);
+  }, [fetchMetricsSummary, lastSweepAt, daemonStatus?.lastSweepAt]);
 
   const handleAddChannel = () => {
     if (draftChannels.length >= 8) return;
@@ -241,15 +304,23 @@ export function MonitorView({
     setSavingAlerts(true);
     setSaveMessage(null);
     const cleanedChannels = draftChannels.filter((c) => c.url.trim().length > 0);
-    const ok = await onSaveDaemonAndAlerts(draftBg, cleanedChannels);
+    const ok = await onSaveDaemonAndAlerts(draftBg, cleanedChannels, draftSnmp);
     setSavingAlerts(false);
-    setSaveMessage(ok ? 'Saved to server workspace.' : 'Failed to save settings to server.');
+    if (ok) {
+      // Clear sensitive password inputs from memory once saved on server
+      setDraftSnmp((prev) => ({ ...prev, community: '', authPassword: '', privPassword: '' }));
+      setSaveMessage('Saved daemon, SNMP telemetry, and alert settings to server.');
+    } else {
+      setSaveMessage('Failed to save settings to server.');
+    }
   };
 
   const handleRunDaemonNow = async () => {
     setDaemonSweeping(true);
     try {
       await onTriggerDaemonSweep();
+      await fetchMetricsSummary();
+      setMetricsRefreshNonce((n) => n + 1);
     } finally {
       setDaemonSweeping(false);
     }
@@ -260,7 +331,7 @@ export function MonitorView({
     try {
       // Save first so newly added/edited channel URLs exist on the server
       const cleanedChannels = draftChannels.filter((c) => c.url.trim().length > 0);
-      await onSaveDaemonAndAlerts(draftBg, cleanedChannels);
+      await onSaveDaemonAndAlerts(draftBg, cleanedChannels, draftSnmp);
       const res = await onTestAlertChannel(channelId);
       setTestFeedback((prev) => ({ ...prev, [channelId]: res }));
     } finally {
@@ -704,6 +775,17 @@ export function MonitorView({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setActiveTab('history')}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                      activeTab === 'history'
+                        ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                        : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    30-Day History
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setActiveTab('alerts')}
                     className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
                       activeTab === 'alerts'
@@ -716,7 +798,7 @@ export function MonitorView({
                 </div>
               </div>
 
-              {activeTab !== 'alerts' && (
+              {(activeTab === 'hosts' || activeTab === 'services') && (
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
                     <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -772,7 +854,21 @@ export function MonitorView({
               )}
             </div>
 
-            {activeTab === 'alerts' ? (
+            {activeTab === 'history' ? (
+              <MetricsHistoryPanel
+                nodes={map.nodes}
+                selectedNodeId={selectedHistoryNodeId}
+                onSelectNodeId={(id) => setSelectedHistoryNodeId(id)}
+                summariesByNodeId={metricsSummaryByNode}
+                snmpEnabled={snmpTelemetry.enabled}
+                onOpenSnmpConfig={() => setActiveTab('alerts')}
+                refreshNonce={metricsRefreshNonce}
+                onHistoryCleared={() => {
+                  void fetchMetricsSummary();
+                  setMetricsRefreshNonce((n) => n + 1);
+                }}
+              />
+            ) : activeTab === 'alerts' ? (
               <div className="p-5 space-y-6">
                 {/* 24/7 Server Background Monitor Daemon */}
                 <div className="space-y-3 pb-5 border-b border-slate-200 dark:border-neutral-800">
@@ -896,6 +992,184 @@ export function MonitorView({
                       )}
                     </div>
                   </div>
+                </div>
+
+                {/* SNMP Telemetry Polling (v2c / v3 — Bandwidth, CPU & RAM) */}
+                <div className="space-y-3 pb-5 border-b border-slate-200 dark:border-neutral-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Shield className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        SNMP Telemetry Polling (Bandwidth, CPU &amp; RAM)
+                      </h3>
+                    </div>
+                    <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                      {(['3', '2c'] as const).map((ver) => (
+                        <button
+                          key={ver}
+                          type="button"
+                          onClick={() =>
+                            setDraftSnmp((prev) => ({ ...prev, version: ver as SnmpVersion }))
+                          }
+                          className={`px-2.5 py-0.5 text-[11px] font-mono font-medium rounded-md cursor-pointer ${
+                            draftSnmp.version === ver
+                              ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                              : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          SNMPv{ver}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-slate-600 dark:text-zinc-400">
+                    When enabled on a self-hosted LAN server, every monitor sweep also queries IF-MIB (64-bit interface octets) and HOST-RESOURCES / UCD-SNMP (CPU &amp; memory) to populate 30-day Bandwidth, CPU, and RAM graphs. Credentials are stored only on your server (<code className="font-mono">0600</code>) and never sent back to browsers.
+                  </p>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+                    <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draftSnmp.enabled}
+                        disabled={cloudRuntime}
+                        onChange={(e) =>
+                          setDraftSnmp((prev) => ({ ...prev, enabled: e.target.checked }))
+                        }
+                        className="rounded border-slate-300 dark:border-neutral-700 text-cyan-600 focus:ring-cyan-500"
+                      />
+                      Enable SNMP Telemetry
+                    </label>
+
+                    <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                      <span>UDP Port</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={draftSnmp.port}
+                        onChange={(e) =>
+                          setDraftSnmp((prev) => ({
+                            ...prev,
+                            port: Math.max(1, Math.min(65535, Number(e.target.value) || 161)),
+                          }))
+                        }
+                        className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                      />
+                    </label>
+
+                    {draftSnmp.version === '2c' ? (
+                      <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1 lg:col-span-2">
+                        <span>SNMPv2c Community</span>
+                        <input
+                          type="password"
+                          value={draftSnmp.community ?? ''}
+                          onChange={(e) =>
+                            setDraftSnmp((prev) => ({ ...prev, community: e.target.value }))
+                          }
+                          placeholder={
+                            snmpTelemetry.hasCommunity
+                              ? 'Stored on server (leave blank to keep)'
+                              : 'public'
+                          }
+                          className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                        />
+                      </label>
+                    ) : (
+                      <>
+                        <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                          <span>USM Username</span>
+                          <input
+                            type="text"
+                            value={draftSnmp.username ?? ''}
+                            onChange={(e) =>
+                              setDraftSnmp((prev) => ({ ...prev, username: e.target.value }))
+                            }
+                            placeholder="netmap-ro"
+                            className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                          />
+                        </label>
+
+                        <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                          <span>Security Level</span>
+                          <select
+                            value={draftSnmp.securityLevel}
+                            onChange={(e) => {
+                              const lvl = e.target.value as SnmpSecurityLevel;
+                              setDraftSnmp((prev) => ({
+                                ...prev,
+                                securityLevel: lvl,
+                                privProtocol: lvl === 'authPriv' ? 'AES128' : 'NONE',
+                              }));
+                            }}
+                            className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                          >
+                            <option value="authPriv">authPriv (AES-128)</option>
+                            <option value="authNoPriv">authNoPriv</option>
+                            <option value="noAuthNoPriv">noAuthNoPriv</option>
+                          </select>
+                        </label>
+                      </>
+                    )}
+                  </div>
+
+                  {draftSnmp.version === '3' && draftSnmp.securityLevel !== 'noAuthNoPriv' && (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                        <span>Auth Protocol</span>
+                        <select
+                          value={draftSnmp.authProtocol}
+                          onChange={(e) =>
+                            setDraftSnmp((prev) => ({
+                              ...prev,
+                              authProtocol: e.target.value as SnmpAuthProtocol,
+                            }))
+                          }
+                          className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                        >
+                          <option value="SHA256">HMAC-SHA-256</option>
+                          <option value="SHA1">HMAC-SHA-1</option>
+                          <option value="MD5">HMAC-MD5</option>
+                        </select>
+                      </label>
+
+                      <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                        <span>Auth Passphrase</span>
+                        <input
+                          type="password"
+                          value={draftSnmp.authPassword ?? ''}
+                          onChange={(e) =>
+                            setDraftSnmp((prev) => ({ ...prev, authPassword: e.target.value }))
+                          }
+                          placeholder={
+                            snmpTelemetry.hasAuthPassword
+                              ? 'Stored on server (leave blank to keep)'
+                              : '8+ characters'
+                          }
+                          className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                        />
+                      </label>
+
+                      {draftSnmp.securityLevel === 'authPriv' && (
+                        <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                          <span>AES-128 Privacy Passphrase</span>
+                          <input
+                            type="password"
+                            value={draftSnmp.privPassword ?? ''}
+                            onChange={(e) =>
+                              setDraftSnmp((prev) => ({ ...prev, privPassword: e.target.value }))
+                            }
+                            placeholder={
+                              snmpTelemetry.hasPrivPassword
+                                ? 'Stored on server (leave blank to keep)'
+                                : '8+ characters'
+                            }
+                            className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Webhook / Push Alert Channels */}
@@ -1126,6 +1400,17 @@ export function MonitorView({
                                   </div>
                                   <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
                                     {node.ip}
+                                    {(() => {
+                                      const m = metricsSummaryByNode[node.id];
+                                      if (!m) return null;
+                                      const parts: string[] = [];
+                                      if (m.latestCpuPct !== null) parts.push(`CPU ${m.latestCpuPct}%`);
+                                      if (m.latestRxMbps !== null || m.latestTxMbps !== null) {
+                                        const bw = (m.latestRxMbps ?? 0) + (m.latestTxMbps ?? 0);
+                                        parts.push(`${bw.toFixed(1)} Mbps`);
+                                      }
+                                      return parts.length > 0 ? ` · ${parts.join(' · ')}` : null;
+                                    })()}
                                   </div>
                                 </div>
                               </div>
@@ -1175,6 +1460,18 @@ export function MonitorView({
                                   className="h-7 px-2.5 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-50 text-[11px] font-medium text-slate-700 dark:text-zinc-200 cursor-pointer"
                                 >
                                   {isChecking ? '...' : 'Check'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedHistoryNodeId(node.id);
+                                    setActiveTab('history');
+                                  }}
+                                  title="30-day metrics history"
+                                  aria-label={`View 30-day history for ${node.hostname}`}
+                                  className="h-7 w-7 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-500 dark:text-zinc-300 inline-flex items-center justify-center cursor-pointer"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"

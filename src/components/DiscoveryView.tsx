@@ -10,7 +10,10 @@ import type {
   NetworkLink,
   NetworkNode,
   ServicePort,
+  SnmpAuthProtocol,
   SnmpDiscoveryResponse,
+  SnmpSecurityLevel,
+  SnmpVersion,
 } from '../types/network';
 import {
   buildLanAgentScript,
@@ -61,9 +64,15 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
   const [lanResult, setLanResult] = useState<{ nodes: NetworkNode[]; links: NetworkLink[] } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState<'agent' | 'nmap' | null>(null);
 
-  // SNMP / LLDP / CDP Layer-2 switch discovery state
+  // SNMP / LLDP / CDP Layer-2 switch discovery state (SNMPv2c + SNMPv3 USM)
+  const [snmpVersion, setSnmpVersion] = useState<SnmpVersion>('3');
   const [snmpTarget, setSnmpTarget] = useState('192.168.1.1');
   const [snmpCommunity, setSnmpCommunity] = useState('public');
+  const [snmpUsername, setSnmpUsername] = useState('');
+  const [snmpSecurityLevel, setSnmpSecurityLevel] = useState<SnmpSecurityLevel>('authPriv');
+  const [snmpAuthProtocol, setSnmpAuthProtocol] = useState<SnmpAuthProtocol>('SHA256');
+  const [snmpAuthPassword, setSnmpAuthPassword] = useState('');
+  const [snmpPrivPassword, setSnmpPrivPassword] = useState('');
   const [snmpPort, setSnmpPort] = useState('161');
   const [snmpLoading, setSnmpLoading] = useState(false);
   const [snmpError, setSnmpError] = useState<string | null>(null);
@@ -483,14 +492,30 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
 
     try {
       const portNum = Number(snmpPort) || 161;
+      const bodyPayload =
+        snmpVersion === '3'
+          ? {
+              version: '3',
+              target: cleanTarget,
+              port: portNum,
+              username: snmpUsername.trim(),
+              securityLevel: snmpSecurityLevel,
+              authProtocol: snmpAuthProtocol,
+              authPassword: snmpSecurityLevel === 'noAuthNoPriv' ? '' : snmpAuthPassword,
+              privProtocol: snmpSecurityLevel === 'authPriv' ? 'AES128' : 'NONE',
+              privPassword: snmpSecurityLevel === 'authPriv' ? snmpPrivPassword : '',
+            }
+          : {
+              version: '2c',
+              target: cleanTarget,
+              community: snmpCommunity.trim() || 'public',
+              port: portNum,
+            };
+
       const res = await apiFetch('/api/probe/snmp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          target: cleanTarget,
-          community: snmpCommunity.trim() || 'public',
-          port: portNum,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
       const json = (await res.json()) as SnmpDiscoveryResponse & { error?: string };
       if (!res.ok) {
@@ -695,13 +720,32 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
 
         {tab === 'snmp_l2' ? (
           <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-6 space-y-5">
-            <div className="pb-4 border-b border-slate-200 dark:border-neutral-800">
-              <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                SNMPv2c · LLDP · CDP · Switch Port Discovery
+            <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-neutral-800">
+              <div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                  SNMPv2c / SNMPv3 (USM) · LLDP · CDP · Switch Port Discovery
+                </div>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                  Query managed switches, routers, and firewalls over encrypted SNMPv3 (SHA-256/SHA-1/MD5 + AES-128) or SNMPv2c to map real IF-MIB interfaces, LLDP/CDP neighbor links, and BRIDGE-MIB MAC-to-port tables.
+                </p>
               </div>
-              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                Query managed switches, routers, and firewalls over SNMPv2c to map real IF-MIB interfaces, LLDP/CDP neighbor links, and BRIDGE-MIB MAC-to-port tables.
-              </p>
+
+              <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900">
+                {(['3', '2c'] as const).map((ver) => (
+                  <button
+                    key={ver}
+                    type="button"
+                    onClick={() => setSnmpVersion(ver)}
+                    className={`px-3 py-1 text-xs font-mono font-medium rounded-md cursor-pointer ${
+                      snmpVersion === ver
+                        ? 'bg-slate-900 text-white dark:bg-cyan-500 dark:text-black'
+                        : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    SNMPv{ver}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {backendMode !== 'local_server' && (
@@ -727,18 +771,33 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
-                  SNMPv2c Community
-                </label>
-                <input
-                  type="password"
-                  value={snmpCommunity}
-                  onChange={(e) => setSnmpCommunity(e.target.value)}
-                  placeholder="public"
-                  className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
-                />
-              </div>
+              {snmpVersion === '2c' ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                    SNMPv2c Community
+                  </label>
+                  <input
+                    type="password"
+                    value={snmpCommunity}
+                    onChange={(e) => setSnmpCommunity(e.target.value)}
+                    placeholder="public"
+                    className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                    USM Username
+                  </label>
+                  <input
+                    type="text"
+                    value={snmpUsername}
+                    onChange={(e) => setSnmpUsername(e.target.value)}
+                    placeholder="netmap-ro"
+                    className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
@@ -762,6 +821,72 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
                 {snmpLoading ? 'Querying SNMP...' : 'Discover L2 Topology'}
               </button>
             </div>
+
+            {snmpVersion === '3' && (
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-1">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                    Security Level
+                  </label>
+                  <select
+                    value={snmpSecurityLevel}
+                    onChange={(e) => setSnmpSecurityLevel(e.target.value as SnmpSecurityLevel)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                  >
+                    <option value="authPriv">authPriv (Auth + AES-128)</option>
+                    <option value="authNoPriv">authNoPriv (Auth only)</option>
+                    <option value="noAuthNoPriv">noAuthNoPriv (User only)</option>
+                  </select>
+                </div>
+
+                {snmpSecurityLevel !== 'noAuthNoPriv' && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                        Auth Protocol
+                      </label>
+                      <select
+                        value={snmpAuthProtocol}
+                        onChange={(e) => setSnmpAuthProtocol(e.target.value as SnmpAuthProtocol)}
+                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                      >
+                        <option value="SHA256">HMAC-SHA-256 (RFC 7860)</option>
+                        <option value="SHA1">HMAC-SHA-1</option>
+                        <option value="MD5">HMAC-MD5</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                        Auth Passphrase (8+ chars)
+                      </label>
+                      <input
+                        type="password"
+                        value={snmpAuthPassword}
+                        onChange={(e) => setSnmpAuthPassword(e.target.value)}
+                        placeholder="Authentication passphrase"
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {snmpSecurityLevel === 'authPriv' && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1.5">
+                      AES-128 Privacy Passphrase
+                    </label>
+                    <input
+                      type="password"
+                      value={snmpPrivPassword}
+                      onChange={(e) => setSnmpPrivPassword(e.target.value)}
+                      placeholder="Privacy passphrase"
+                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {snmpError && (
               <div className="px-3.5 py-2.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs text-red-700 dark:text-red-300">
@@ -804,7 +929,7 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
 
                 {snmpResponse.devices.length === 0 ? (
                   <div className="p-6 text-center rounded-lg border border-slate-200 dark:border-neutral-800 text-xs text-slate-500 dark:text-zinc-400">
-                    No SNMPv2c agents responded on UDP {snmpPort}. Confirm SNMPv2c is enabled on your switch/router and verify the community string.
+                    No SNMPv{snmpVersion} agents responded on UDP {snmpPort}. Confirm SNMPv{snmpVersion} is enabled on your switch/router and verify credentials.
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -943,7 +1068,7 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.4.0', 'fyxor-netmap-linux.tar.gz')}
+                        onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.5.0', 'fyxor-netmap-linux.tar.gz')}
                         className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />

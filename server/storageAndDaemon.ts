@@ -5,6 +5,15 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import type { RecordNodeMetricInput } from './metricsHistory';
+import {
+  querySnmpHostMetrics,
+  type SnmpAuthOptions,
+  type SnmpAuthProtocol,
+  type SnmpPrivProtocol,
+  type SnmpSecurityLevel,
+  type SnmpVersion,
+} from './snmpDiscovery';
 
 export type AlertChannelType = 'discord' | 'slack' | 'ntfy' | 'webhook';
 
@@ -25,6 +34,32 @@ export interface BackgroundMonitorConfig {
   intervalSec: 15 | 30 | 60 | 300;
   defaultThresholdMs: number;
   alertOnRecovery: boolean;
+}
+
+export interface StoredSnmpTelemetryConfig {
+  enabled: boolean;
+  version: SnmpVersion;
+  port: number;
+  community: string;
+  username: string;
+  securityLevel: SnmpSecurityLevel;
+  authProtocol: SnmpAuthProtocol;
+  authPassword: string;
+  privProtocol: SnmpPrivProtocol;
+  privPassword: string;
+}
+
+export interface PublicSnmpTelemetryConfig {
+  enabled: boolean;
+  version: SnmpVersion;
+  port: number;
+  username: string;
+  securityLevel: SnmpSecurityLevel;
+  authProtocol: SnmpAuthProtocol;
+  privProtocol: SnmpPrivProtocol;
+  hasCommunity: boolean;
+  hasAuthPassword: boolean;
+  hasPrivPassword: boolean;
 }
 
 export interface StoredMonitorEvent {
@@ -84,8 +119,13 @@ export interface ServerWorkspaceState {
   activeMapId: string | null;
   maps: StoredTopologyMap[];
   backgroundMonitor: BackgroundMonitorConfig;
+  snmpTelemetry: StoredSnmpTelemetryConfig;
   alertChannels: AlertChannel[];
   daemonEvents: StoredMonitorEvent[];
+}
+
+export interface PublicServerWorkspaceState extends Omit<ServerWorkspaceState, 'snmpTelemetry'> {
+  snmpTelemetry: PublicSnmpTelemetryConfig;
 }
 
 export interface DaemonProbeTarget {
@@ -123,6 +163,19 @@ const DEFAULT_BG_CONFIG: BackgroundMonitorConfig = {
   alertOnRecovery: true,
 };
 
+const DEFAULT_SNMP_TELEMETRY_CONFIG: StoredSnmpTelemetryConfig = {
+  enabled: false,
+  version: '3',
+  port: 161,
+  community: '',
+  username: '',
+  securityLevel: 'authPriv',
+  authProtocol: 'SHA256',
+  authPassword: '',
+  privProtocol: 'AES128',
+  privPassword: '',
+};
+
 function createEmptyState(): ServerWorkspaceState {
   return {
     version: 1,
@@ -130,8 +183,73 @@ function createEmptyState(): ServerWorkspaceState {
     activeMapId: null,
     maps: [],
     backgroundMonitor: { ...DEFAULT_BG_CONFIG },
+    snmpTelemetry: { ...DEFAULT_SNMP_TELEMETRY_CONFIG },
     alertChannels: [],
     daemonEvents: [],
+  };
+}
+
+function toPublicSnmpTelemetry(cfg: StoredSnmpTelemetryConfig): PublicSnmpTelemetryConfig {
+  return {
+    enabled: cfg.enabled,
+    version: cfg.version,
+    port: cfg.port,
+    username: cfg.username,
+    securityLevel: cfg.securityLevel,
+    authProtocol: cfg.authProtocol,
+    privProtocol: cfg.privProtocol,
+    hasCommunity: cfg.community.length > 0,
+    hasAuthPassword: cfg.authPassword.length > 0,
+    hasPrivPassword: cfg.privPassword.length > 0,
+  };
+}
+
+function sanitizeSnmpTelemetryConfig(
+  raw: unknown,
+  existing?: StoredSnmpTelemetryConfig
+): StoredSnmpTelemetryConfig {
+  const base = existing ?? DEFAULT_SNMP_TELEMETRY_CONFIG;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...base };
+  }
+  const obj = raw as Record<string, unknown>;
+  const version: SnmpVersion = obj.version === '2c' ? '2c' : '3';
+  const portRaw = Number(obj.port ?? base.port);
+  const port = Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 161;
+  const securityLevel: SnmpSecurityLevel =
+    obj.securityLevel === 'noAuthNoPriv'
+      ? 'noAuthNoPriv'
+      : obj.securityLevel === 'authNoPriv'
+        ? 'authNoPriv'
+        : 'authPriv';
+  const authProtocol: SnmpAuthProtocol =
+    obj.authProtocol === 'SHA1' || obj.authProtocol === 'MD5' ? obj.authProtocol : 'SHA256';
+  const privProtocol: SnmpPrivProtocol = securityLevel === 'authPriv' ? 'AES128' : 'NONE';
+
+  const cleanAscii = (val: unknown, maxLen: number): string | null => {
+    if (typeof val !== 'string') return null;
+    const trimmed = val.trim().slice(0, maxLen);
+    if (!trimmed) return '';
+    return /^[\x20-\x7e]+$/.test(trimmed) ? trimmed : null;
+  };
+
+  const usernameCandidate = cleanAscii(obj.username, 64);
+  const communityCandidate = cleanAscii(obj.community, 64);
+  const authPassCandidate = cleanAscii(obj.authPassword, 128);
+  const privPassCandidate = cleanAscii(obj.privPassword, 128);
+
+  return {
+    enabled: Boolean(obj.enabled),
+    version,
+    port,
+    username: usernameCandidate !== null ? usernameCandidate : base.username,
+    securityLevel,
+    authProtocol,
+    privProtocol,
+    // Preserve existing stored secrets if the UI submitted an empty placeholder
+    community: communityCandidate ? communityCandidate : base.community,
+    authPassword: authPassCandidate ? authPassCandidate : base.authPassword,
+    privPassword: privPassCandidate ? privPassCandidate : base.privPassword,
   };
 }
 
@@ -607,6 +725,7 @@ export class WorkspaceStoreAndDaemon {
       isCloudRuntime: () => boolean;
       allowLocalLanScan: () => boolean;
       probeTargets: (targets: DaemonProbeTarget[]) => Promise<DaemonProbeOutcome[]>;
+      onMetricSample?: (sample: RecordNodeMetricInput) => void;
     }
   ) {
     this.dataDir = resolveDataDir();
@@ -632,6 +751,7 @@ export class WorkspaceStoreAndDaemon {
         activeMapId: typeof parsed.activeMapId === 'string' ? parsed.activeMapId : null,
         maps: sanitizeMaps(parsed.maps),
         backgroundMonitor: sanitizeBackgroundConfig(parsed.backgroundMonitor),
+        snmpTelemetry: sanitizeSnmpTelemetryConfig(parsed.snmpTelemetry),
         alertChannels: sanitizeAlertChannels(parsed.alertChannels),
         daemonEvents: sanitizeEvents(parsed.daemonEvents),
       };
@@ -660,10 +780,39 @@ export class WorkspaceStoreAndDaemon {
     return this.writeQueue;
   }
 
-  getState(): ServerWorkspaceState & { daemonStatus: DaemonStatusSnapshot } {
+  getState(): PublicServerWorkspaceState & { daemonStatus: DaemonStatusSnapshot } {
+    const { snmpTelemetry, ...rest } = this.state;
     return {
-      ...this.state,
+      ...rest,
+      snmpTelemetry: toPublicSnmpTelemetry(snmpTelemetry),
       daemonStatus: { ...this.daemonStatus },
+    };
+  }
+
+  getSnmpTelemetryAuth(): { enabled: boolean; port: number; auth: SnmpAuthOptions } {
+    const cfg = this.state.snmpTelemetry;
+    if (cfg.version === '3') {
+      return {
+        enabled: cfg.enabled && cfg.username.length > 0,
+        port: cfg.port,
+        auth: {
+          version: '3',
+          username: cfg.username,
+          securityLevel: cfg.securityLevel,
+          authProtocol: cfg.authProtocol,
+          authPassword: cfg.authPassword,
+          privProtocol: cfg.privProtocol,
+          privPassword: cfg.privPassword,
+        },
+      };
+    }
+    return {
+      enabled: cfg.enabled && cfg.community.length > 0,
+      port: cfg.port,
+      auth: {
+        version: '2c',
+        community: cfg.community,
+      },
     };
   }
 
@@ -671,8 +820,9 @@ export class WorkspaceStoreAndDaemon {
     maps?: unknown;
     activeMapId?: unknown;
     backgroundMonitor?: unknown;
+    snmpTelemetry?: unknown;
     alertChannels?: unknown;
-  }): Promise<ServerWorkspaceState & { daemonStatus: DaemonStatusSnapshot }> {
+  }): Promise<PublicServerWorkspaceState & { daemonStatus: DaemonStatusSnapshot }> {
     if (payload.maps !== undefined) {
       const nextMaps = sanitizeMaps(payload.maps);
       if (nextMaps.length > 0) {
@@ -687,6 +837,12 @@ export class WorkspaceStoreAndDaemon {
     }
     if (payload.backgroundMonitor !== undefined) {
       this.state.backgroundMonitor = sanitizeBackgroundConfig(payload.backgroundMonitor);
+    }
+    if (payload.snmpTelemetry !== undefined) {
+      this.state.snmpTelemetry = sanitizeSnmpTelemetryConfig(
+        payload.snmpTelemetry,
+        this.state.snmpTelemetry
+      );
     }
     if (payload.alertChannels !== undefined) {
       this.state.alertChannels = sanitizeAlertChannels(payload.alertChannels);
@@ -852,6 +1008,53 @@ export class WorkspaceStoreAndDaemon {
           };
           newEvents.push(evt);
         }
+      }
+
+      const snmpCfg = this.getSnmpTelemetryAuth();
+      const snmpTargets =
+        snmpCfg.enabled && this.deps.allowLocalLanScan()
+          ? targetMap.nodes.filter((n) => {
+              const res = outcomeMap.get(n.id);
+              return Boolean(res && res.reachable && net.isIPv4(n.ip));
+            })
+          : [];
+
+      const snmpMetricsByNodeId = new Map<
+        string,
+        Awaited<ReturnType<typeof querySnmpHostMetrics>>
+      >();
+      if (snmpTargets.length > 0) {
+        const snmpConcurrency = 8;
+        for (let i = 0; i < snmpTargets.length; i += snmpConcurrency) {
+          const batch = snmpTargets.slice(i, i + snmpConcurrency);
+          const settled = await Promise.all(
+            batch.map(async (node) => ({
+              nodeId: node.id,
+              metrics: await querySnmpHostMetrics(node.ip, snmpCfg.auth, snmpCfg.port, 1250).catch(() => null),
+            }))
+          );
+          for (const item of settled) {
+            if (item.metrics) snmpMetricsByNodeId.set(item.nodeId, item.metrics);
+          }
+        }
+      }
+
+      const sampleTs = Date.now();
+      for (const node of targetMap.nodes) {
+        const res = outcomeMap.get(node.id);
+        if (!res || res.skippedReason) continue;
+        const snmpMetrics = snmpMetricsByNodeId.get(node.id);
+        this.deps.onMetricSample?.({
+          nodeId: node.id,
+          hostname: node.hostname,
+          ip: node.ip,
+          ts: sampleTs,
+          reachable: res.reachable,
+          latencyMs: res.latencyMs,
+          cpuPct: snmpMetrics?.cpuPct ?? null,
+          memPct: snmpMetrics?.memPct ?? null,
+          interfaceCounters: snmpMetrics?.interfaces,
+        });
       }
 
       targetMap.updatedAt = nowIso;

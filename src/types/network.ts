@@ -279,12 +279,44 @@ export interface DaemonStatusSnapshot {
   storagePath: string;
 }
 
+export type SnmpVersion = '2c' | '3';
+export type SnmpSecurityLevel = 'noAuthNoPriv' | 'authNoPriv' | 'authPriv';
+export type SnmpAuthProtocol = 'SHA256' | 'SHA1' | 'MD5';
+export type SnmpPrivProtocol = 'AES128' | 'NONE';
+
+export interface SnmpTelemetryConfig {
+  enabled: boolean;
+  version: SnmpVersion;
+  port: number;
+  username: string;
+  securityLevel: SnmpSecurityLevel;
+  authProtocol: SnmpAuthProtocol;
+  privProtocol: SnmpPrivProtocol;
+  hasCommunity: boolean;
+  hasAuthPassword: boolean;
+  hasPrivPassword: boolean;
+}
+
+export interface SnmpTelemetrySavePayload {
+  enabled: boolean;
+  version: SnmpVersion;
+  port: number;
+  community?: string;
+  username?: string;
+  securityLevel: SnmpSecurityLevel;
+  authProtocol: SnmpAuthProtocol;
+  authPassword?: string;
+  privProtocol: SnmpPrivProtocol;
+  privPassword?: string;
+}
+
 export interface ServerWorkspaceResponse {
   version: number;
   updatedAt: string | null;
   activeMapId: string | null;
   maps: TopologyMap[];
   backgroundMonitor: BackgroundMonitorConfig;
+  snmpTelemetry?: SnmpTelemetryConfig;
   alertChannels: AlertChannel[];
   daemonEvents: MonitorEvent[];
   daemonStatus: DaemonStatusSnapshot;
@@ -324,6 +356,7 @@ export interface SnmpDeviceResult {
   sysObjectId: string;
   sysLocation?: string;
   sysUptimeSec: number | null;
+  snmpVersion?: SnmpVersion;
   role: DeviceRole;
   vendor?: string;
   os: OsFamily;
@@ -337,7 +370,70 @@ export interface SnmpDiscoveryResponse {
   queriedCount: number;
   respondedCount: number;
   durationMs: number;
+  snmpVersion?: SnmpVersion;
   devices: SnmpDeviceResult[];
+}
+
+export type MetricsRange = '24h' | '7d' | '30d';
+
+export interface MetricSamplePoint {
+  ts: number;
+  latencyMs: number | null;
+  uptimePct: number;
+  rxMbps: number | null;
+  txMbps: number | null;
+  cpuPct: number | null;
+  memPct: number | null;
+}
+
+export interface InterfaceRateSnapshot {
+  ifIndex: number;
+  name: string;
+  operStatus: 'up' | 'down' | 'testing' | 'unknown';
+  speedMbps: number | null;
+  rxMbps: number;
+  txMbps: number;
+}
+
+export interface NodeMetricsSummary {
+  nodeId: string;
+  hostname: string;
+  ip: string;
+  updatedAt: string;
+  latestLatencyMs: number | null;
+  latestRxMbps: number | null;
+  latestTxMbps: number | null;
+  latestCpuPct: number | null;
+  latestMemPct: number | null;
+  uptime24hPct: number | null;
+  uptime30dPct: number | null;
+  points24h: number;
+  buckets30d: number;
+  interfaceCount: number;
+}
+
+export interface NodeMetricsHistoryResponse {
+  nodeId: string;
+  hostname: string;
+  ip: string;
+  range: MetricsRange;
+  points: MetricSamplePoint[];
+  interfaces: InterfaceRateSnapshot[];
+  stats: {
+    sampleCount: number;
+    uptimePct: number | null;
+    avgLatencyMs: number | null;
+    p95LatencyMs: number | null;
+    maxLatencyMs: number | null;
+    avgRxMbps: number | null;
+    peakRxMbps: number | null;
+    avgTxMbps: number | null;
+    peakTxMbps: number | null;
+    avgCpuPct: number | null;
+    maxCpuPct: number | null;
+    avgMemPct: number | null;
+    maxMemPct: number | null;
+  };
 }
 
 export type LiveCaptureFilterPreset =
@@ -357,4 +453,5 @@ export interface LiveCaptureCapability {
   reason?: string;
   interfaces: Array<{ name: string; address: string; cidr: string }>;
 }
+
 

@@ -357,7 +357,7 @@ SVCEOF
   sudo systemctl restart fyxor-netmap
   FIRST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
   echo ""
-  echo "FyxOr NetMap v2.4.0 headless server is running!"
+  echo "FyxOr NetMap v2.5.0 headless server is running!"
   echo "  - Open in any LAN browser: ${SCHEME}://${FIRST_IP:-<server-ip>}:${PORT}"
   if [ "${WITH_HTTPS}" -eq 1 ]; then
     echo "  - TLS certificate: ${CERT_FILE}"
@@ -366,7 +366,7 @@ SVCEOF
   echo "  - Optional live NIC capture: sudo apt-get install -y tcpdump && sudo setcap cap_net_raw,cap_net_admin=eip \$(command -v tcpdump)"
 else
   echo ""
-  echo "FyxOr NetMap v2.4.0 installed successfully!"
+  echo "FyxOr NetMap v2.5.0 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then

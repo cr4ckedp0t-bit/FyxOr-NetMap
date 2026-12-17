@@ -9,6 +9,8 @@ import type {
   NetworkLink,
   NetworkNode,
   ServerWorkspaceResponse,
+  SnmpTelemetryConfig,
+  SnmpTelemetrySavePayload,
   TopologyMap,
 } from './types/network';
 import { applyTopologyLayout, resolveChipOverlaps } from './utils/layouts';
@@ -110,6 +112,18 @@ export default function App() {
     defaultThresholdMs: 50,
     alertOnRecovery: true,
   });
+  const [snmpTelemetry, setSnmpTelemetry] = useState<SnmpTelemetryConfig>({
+    enabled: false,
+    version: '3',
+    port: 161,
+    username: '',
+    securityLevel: 'authPriv',
+    authProtocol: 'SHA256',
+    privProtocol: 'AES128',
+    hasCommunity: false,
+    hasAuthPassword: false,
+    hasPrivPassword: false,
+  });
   const [alertChannels, setAlertChannels] = useState<AlertChannel[]>([]);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatusSnapshot | null>(null);
   const [daemonEvents, setDaemonEvents] = useState<MonitorEvent[]>([]);
@@ -163,6 +177,7 @@ export default function App() {
       const data = (await res.json()) as ServerWorkspaceResponse;
       setCloudRuntime(Boolean(data.cloudRuntime));
       if (data.backgroundMonitor) setBackgroundMonitor(data.backgroundMonitor);
+      if (data.snmpTelemetry) setSnmpTelemetry(data.snmpTelemetry);
       if (Array.isArray(data.alertChannels)) setAlertChannels(data.alertChannels);
       if (data.daemonStatus) setDaemonStatus(data.daemonStatus);
       if (Array.isArray(data.daemonEvents)) setDaemonEvents(data.daemonEvents);
@@ -239,7 +254,11 @@ export default function App() {
   }, [maps, activeMapId, authLocked]);
 
   const handleSaveDaemonAndAlerts = useCallback(
-    async (bg: BackgroundMonitorConfig, channels: AlertChannel[]): Promise<boolean> => {
+    async (
+      bg: BackgroundMonitorConfig,
+      channels: AlertChannel[],
+      snmp: SnmpTelemetrySavePayload
+    ): Promise<boolean> => {
       try {
         const res = await apiFetch('/api/workspace', {
           method: 'PUT',
@@ -248,12 +267,14 @@ export default function App() {
             maps,
             activeMapId,
             backgroundMonitor: bg,
+            snmpTelemetry: snmp,
             alertChannels: channels,
           }),
         });
         if (!res.ok) return false;
         const data = (await res.json()) as ServerWorkspaceResponse;
         setBackgroundMonitor(data.backgroundMonitor);
+        if (data.snmpTelemetry) setSnmpTelemetry(data.snmpTelemetry);
         setAlertChannels(data.alertChannels);
         setDaemonStatus(data.daemonStatus);
         setDaemonEvents(data.daemonEvents ?? []);
@@ -748,6 +769,7 @@ export default function App() {
             probeCapability={monitor.probeCapability}
             sweepNotice={monitor.sweepNotice}
             backgroundMonitor={backgroundMonitor}
+            snmpTelemetry={snmpTelemetry}
             alertChannels={alertChannels}
             daemonStatus={daemonStatus}
             cloudRuntime={cloudRuntime}

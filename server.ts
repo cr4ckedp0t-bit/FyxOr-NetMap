@@ -20,7 +20,15 @@ import {
   validateCaptureInterface,
   validateCapturePreset,
 } from './server/liveCapture';
-import { runSnmpSweep } from './server/snmpDiscovery';
+import { MetricsHistoryStore, type MetricsRange } from './server/metricsHistory';
+import {
+  querySnmpHostMetrics,
+  runSnmpSweep,
+  type SnmpAuthOptions,
+  type SnmpAuthProtocol,
+  type SnmpSecurityLevel,
+  type SnmpVersion,
+} from './server/snmpDiscovery';
 import { WorkspaceStoreAndDaemon, type DaemonProbeOutcome, type DaemonProbeTarget } from './server/storageAndDaemon';
 
 const execFileAsync = promisify(execFile);
@@ -2388,9 +2396,13 @@ async function createServer() {
     next();
   });
 
+  const metricsStore = new MetricsHistoryStore(isCloudRuntime);
+  await metricsStore.init();
+
   const workspaceStore = new WorkspaceStoreAndDaemon({
     isCloudRuntime,
     allowLocalLanScan: () => !isCloudRuntime(),
+    onMetricSample: (sample) => metricsStore.recordSample(sample),
     probeTargets: async (targets: DaemonProbeTarget[]): Promise<DaemonProbeOutcome[]> => {
       const allowLocal = !isCloudRuntime();
       const timeoutMs = allowLocal ? 650 : 1200;
@@ -2447,7 +2459,7 @@ async function createServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.4.0',
+      version: '2.5.0',
       https: tlsEnabled,
       authRequired: ADMIN_AUTH_ENABLED,
       features: [
@@ -2460,6 +2472,8 @@ async function createServer() {
         'live-capture',
         'ssdp-mdns-lan',
         'snmp-lldp-cdp',
+        'snmpv3',
+        'metrics-history-30d',
         'https',
       ],
     });
@@ -2596,6 +2610,8 @@ async function createServer() {
       base === 'tls' ||
       base === 'workspace-store.json' ||
       base === 'workspace-store.json.tmp' ||
+      base === 'metrics-history.json' ||
+      base === 'metrics-history.json.tmp' ||
       base === '.env' ||
       (base.startsWith('.env.') && base !== '.env.example') ||
       base === '.npmrc' ||
@@ -2766,6 +2782,8 @@ async function createServer() {
         '--exclude=tls',
         '--exclude=workspace-store.json',
         '--exclude=workspace-store.json.tmp',
+        '--exclude=metrics-history.json',
+        '--exclude=metrics-history.json.tmp',
         '--exclude=.env',
         '--exclude=.env.local',
         '--exclude=.env.production',
@@ -3298,6 +3316,50 @@ async function createServer() {
 
       await Promise.all(workers);
 
+      // Record reachability/latency (and optional SNMP CPU/RAM/Bandwidth if enabled on LAN) into 30-day metrics history
+      const snmpCfg = workspaceStore.getSnmpTelemetryAuth();
+      const snmpByNodeId = new Map<string, Awaited<ReturnType<typeof querySnmpHostMetrics>>>();
+      if (allowLocal && snmpCfg.enabled) {
+        const reachableIpv4 = results.filter(
+          (r) => r && r.reachable && !r.skippedReason && r.resolvedIp && net.isIPv4(r.resolvedIp)
+        );
+        const snmpConcurrency = 8;
+        for (let i = 0; i < reachableIpv4.length; i += snmpConcurrency) {
+          const batch = reachableIpv4.slice(i, i + snmpConcurrency);
+          const settled = await Promise.all(
+            batch.map(async (item) => ({
+              id: item.id,
+              metrics: await querySnmpHostMetrics(
+                item.resolvedIp!,
+                snmpCfg.auth,
+                snmpCfg.port,
+                1100
+              ).catch(() => null),
+            }))
+          );
+          for (const entry of settled) {
+            if (entry.metrics) snmpByNodeId.set(entry.id, entry.metrics);
+          }
+        }
+      }
+
+      const sampleTs = Date.now();
+      for (const r of results) {
+        if (!r || r.skippedReason) continue;
+        const snmpMetrics = snmpByNodeId.get(r.id);
+        metricsStore.recordSample({
+          nodeId: r.id,
+          hostname: r.host,
+          ip: r.resolvedIp || r.host,
+          ts: sampleTs,
+          reachable: r.reachable,
+          latencyMs: r.latencyMs,
+          cpuPct: snmpMetrics?.cpuPct ?? null,
+          memPct: snmpMetrics?.memPct ?? null,
+          interfaceCounters: snmpMetrics?.interfaces,
+        });
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         checkedAt: new Date().toISOString(),
@@ -3338,6 +3400,7 @@ async function createServer() {
         maps: req.body.maps,
         activeMapId: req.body.activeMapId,
         backgroundMonitor: req.body.backgroundMonitor,
+        snmpTelemetry: req.body.snmpTelemetry,
         alertChannels: req.body.alertChannels,
       });
       res.setHeader('Cache-Control', 'no-store');
@@ -3348,6 +3411,70 @@ async function createServer() {
     } catch {
       res.status(500).json({ error: 'Failed to persist workspace on server.' });
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // 30-Day Historical Metrics (Bandwidth / Latency / CPU / Memory)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/metrics/summary', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      updatedAt: new Date().toISOString(),
+      retentionDays: 30,
+      nodes: metricsStore.getSummary(),
+    });
+  });
+
+  app.get('/api/metrics/node/:nodeId', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawId = typeof req.params.nodeId === 'string' ? req.params.nodeId.trim().slice(0, 96) : '';
+    if (!rawId || rawId === '__proto__' || rawId === 'constructor' || rawId === 'prototype') {
+      res.status(400).json({ error: 'Invalid nodeId.' });
+      return;
+    }
+    const rawRange = typeof req.query.range === 'string' ? req.query.range : '24h';
+    const range: MetricsRange = rawRange === '7d' || rawRange === '30d' ? rawRange : '24h';
+    const history = metricsStore.getNodeHistory(rawId, range);
+    if (!history) {
+      res.json({
+        nodeId: rawId,
+        hostname: rawId,
+        ip: '',
+        range,
+        points: [],
+        interfaces: [],
+        stats: {
+          sampleCount: 0,
+          uptimePct: null,
+          avgLatencyMs: null,
+          p95LatencyMs: null,
+          maxLatencyMs: null,
+          avgRxMbps: null,
+          peakRxMbps: null,
+          avgTxMbps: null,
+          peakTxMbps: null,
+          avgCpuPct: null,
+          maxCpuPct: null,
+          avgMemPct: null,
+          maxMemPct: null,
+        },
+      });
+      return;
+    }
+    res.json(history);
+  });
+
+  app.delete('/api/metrics/history', async (req: Request, res: Response) => {
+    if (!checkWorkspaceRateLimit(req)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Rate limit reached. Try again shortly.' });
+      return;
+    }
+    const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId.trim().slice(0, 96) : undefined;
+    await metricsStore.clearHistory(nodeId || undefined);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
   });
 
   app.post('/api/monitor/daemon/sweep', async (req: Request, res: Response) => {
@@ -3398,7 +3525,7 @@ async function createServer() {
   });
 
   // -------------------------------------------------------------------------
-  // SNMPv2c / LLDP / CDP / BRIDGE-MIB Layer-2 Discovery
+  // SNMPv2c & SNMPv3 (USM) / LLDP / CDP / BRIDGE-MIB Layer-2 Discovery
   // -------------------------------------------------------------------------
 
   app.post('/api/probe/snmp', async (req: Request, res: Response) => {
@@ -3423,13 +3550,69 @@ async function createServer() {
     }
 
     const rawTarget = typeof req.body.target === 'string' ? req.body.target.trim().slice(0, 1024) : '';
-    const community =
-      typeof req.body.community === 'string' && req.body.community.trim()
-        ? req.body.community.trim().slice(0, 64)
-        : 'public';
-    if (!/^[\x20-\x7e]{1,64}$/.test(community)) {
-      res.status(400).json({ error: 'SNMP community string must contain printable ASCII characters only.' });
-      return;
+    const snmpVersion: SnmpVersion = req.body.version === '3' ? '3' : '2c';
+    let snmpAuth: SnmpAuthOptions;
+
+    if (snmpVersion === '3') {
+      const username = typeof req.body.username === 'string' ? req.body.username.trim().slice(0, 64) : '';
+      if (!username || !/^[\x20-\x7e]{1,64}$/.test(username)) {
+        res.status(400).json({ error: 'SNMPv3 username must be 1–64 printable ASCII characters.' });
+        return;
+      }
+      const securityLevel: SnmpSecurityLevel =
+        req.body.securityLevel === 'noAuthNoPriv'
+          ? 'noAuthNoPriv'
+          : req.body.securityLevel === 'authNoPriv'
+            ? 'authNoPriv'
+            : 'authPriv';
+      const authProtocol: SnmpAuthProtocol =
+        req.body.authProtocol === 'SHA256' || req.body.authProtocol === 'MD5'
+          ? req.body.authProtocol
+          : 'SHA1';
+      const authPassword =
+        typeof req.body.authPassword === 'string' ? req.body.authPassword.trim().slice(0, 128) : '';
+      const privPassword =
+        typeof req.body.privPassword === 'string' ? req.body.privPassword.trim().slice(0, 128) : '';
+      const contextName =
+        typeof req.body.contextName === 'string' ? req.body.contextName.trim().slice(0, 64) : '';
+
+      if (securityLevel === 'authNoPriv' || securityLevel === 'authPriv') {
+        if (authPassword.length < 8 || !/^[\x20-\x7e]{8,128}$/.test(authPassword)) {
+          res.status(400).json({ error: 'SNMPv3 auth passphrase must be 8–128 printable ASCII characters.' });
+          return;
+        }
+      }
+      if (securityLevel === 'authPriv') {
+        if (privPassword.length < 8 || !/^[\x20-\x7e]{8,128}$/.test(privPassword)) {
+          res.status(400).json({ error: 'SNMPv3 privacy passphrase must be 8–128 printable ASCII characters.' });
+          return;
+        }
+      }
+      if (contextName && !/^[\x20-\x7e]{1,64}$/.test(contextName)) {
+        res.status(400).json({ error: 'SNMPv3 context name must contain printable ASCII characters only.' });
+        return;
+      }
+
+      snmpAuth = {
+        version: '3',
+        username,
+        securityLevel,
+        authProtocol,
+        authPassword: securityLevel === 'noAuthNoPriv' ? '' : authPassword,
+        privProtocol: securityLevel === 'authPriv' ? 'AES128' : 'NONE',
+        privPassword: securityLevel === 'authPriv' ? privPassword : '',
+        contextName,
+      };
+    } else {
+      const community =
+        typeof req.body.community === 'string' && req.body.community.trim()
+          ? req.body.community.trim().slice(0, 64)
+          : 'public';
+      if (!/^[\x20-\x7e]{1,64}$/.test(community)) {
+        res.status(400).json({ error: 'SNMP community string must contain printable ASCII characters only.' });
+        return;
+      }
+      snmpAuth = { version: '2c', community };
     }
 
     const portRaw = Number(req.body.port ?? 161);
@@ -3483,7 +3666,7 @@ async function createServer() {
     activeSnmpSweepCount += 1;
     try {
       res.setTimeout(0);
-      const sweep = await runSnmpSweep(uniqueIps, community, snmpPort, 1500);
+      const sweep = await runSnmpSweep(uniqueIps, snmpAuth, snmpPort, 1500);
       res.setHeader('Cache-Control', 'no-store');
       res.json(sweep);
     } catch {
