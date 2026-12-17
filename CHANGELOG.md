@@ -2,6 +2,16 @@
 
 All notable changes to **FyxOr NetMap** are documented in this file.
 
+## [2.6.0] - 2026-12-17
+
+### Added
+- **Pluggable Backend Adapter Contracts (`server/adapters/`)**: Extracted clean `IWorkspaceStore`, `IMetricsStore`, and `IDiscoveryPoller` interfaces plus `COMMUNITY_EDITION_LIMITS` metadata exposed on `/api/health`, providing a clean open-core seam for **NetMap ENT** (PostgreSQL + TimescaleDB + distributed Remote Collectors).
+- **100-Node Community Scaling**: Upgraded background daemon sweeps, `/api/monitor/check`, browser monitoring sweeps, and 30-day metrics retention from 64 to **100 nodes per map**.
+- **Bounded Concurrent Polling (`LocalDiscoveryPoller`)**: Replaced sequential daemon probing with a 12-worker concurrent pool and startup jitter to eliminate CPU/UDP bursts on low-power Linux hosts.
+- **Debounced Atomic Write Coalescing**: Coalesces rapid workspace saves into compact JSON atomic writes with graceful `SIGINT`/`SIGTERM` flush hooks.
+- **Paginated Host & Service Tables**: Added 25-row pagination in Inventory and Monitor (Hosts & Services) plus a 100-node capacity indicator and graceful cap notice when importing or adding hosts.
+- **Architecture Blueprint**: Added `docs/ENT_ARCHITECTURE.md` documenting Community vs. NetMap ENT architecture and repository hygiene.
+
 ## [2.5.0] - 2026-12-17
 
 ### Added

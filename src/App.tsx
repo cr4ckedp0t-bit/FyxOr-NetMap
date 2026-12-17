@@ -101,6 +101,8 @@ export default function App() {
   const [tracedLinkIds, setTracedLinkIds] = useState<string[]>([]);
   const [showAddHost, setShowAddHost] = useState(false);
   const [showExport, setShowExport] = useState(false);
+  const [scaleLimitNotice, setScaleLimitNotice] = useState<string | null>(null);
+  const COMMUNITY_MAX_NODES = 100;
   const [isDark, setIsDark] = useState<boolean>(() => {
     const saved = localStorage.getItem(THEME_KEY);
     return saved ? saved === 'dark' : true;
@@ -496,6 +498,12 @@ export default function App() {
   };
 
   const handleAddHost = (node: NetworkNode, connectToNodeId?: string) => {
+    if (activeMap.nodes.length >= COMMUNITY_MAX_NODES) {
+      setScaleLimitNotice(
+        `Community Edition supports up to ${COMMUNITY_MAX_NODES} nodes per map. Remove a host or upgrade to NetMap ENT for 5,000+ node scale.`
+      );
+      return;
+    }
     updateActiveMap((m) => ({
       ...m,
       nodes: resolveChipOverlaps([...m.nodes, node]),
@@ -522,8 +530,16 @@ export default function App() {
     mode: 'merge' | 'new',
     mapTitle?: string
   ) => {
-    const laidOutNodes = applyTopologyLayout(nodes, links, 'hierarchical');
     if (mode === 'new') {
+      const cappedNodes = nodes.slice(0, COMMUNITY_MAX_NODES);
+      const allowedIds = new Set(cappedNodes.map((n) => n.id));
+      const cappedLinks = links.filter((l) => allowedIds.has(l.source) && allowedIds.has(l.target));
+      if (nodes.length > COMMUNITY_MAX_NODES) {
+        setScaleLimitNotice(
+          `Imported ${COMMUNITY_MAX_NODES} of ${nodes.length} hosts (Community Edition limit is ${COMMUNITY_MAX_NODES} nodes per map). NetMap ENT supports 5,000+ nodes across distributed collectors.`
+        );
+      }
+      const laidOutNodes = applyTopologyLayout(cappedNodes, cappedLinks, 'hierarchical');
       const newMap: TopologyMap = {
         id: `map-${Date.now()}`,
         name: mapTitle || `Discovered Map ${maps.length + 1}`,
@@ -531,14 +547,31 @@ export default function App() {
         updatedAt: new Date().toISOString(),
         layoutMode: 'hierarchical',
         nodes: laidOutNodes,
-        links,
+        links: cappedLinks,
       };
       setMaps((prev) => [...prev, newMap]);
       setActiveMapId(newMap.id);
     } else {
+      const remaining = Math.max(0, COMMUNITY_MAX_NODES - activeMap.nodes.length);
+      if (remaining === 0) {
+        setScaleLimitNotice(
+          `This map is already at the Community Edition limit of ${COMMUNITY_MAX_NODES} nodes. Create a new map or use NetMap ENT for larger topologies.`
+        );
+        return;
+      }
+      const acceptedNodes = nodes.slice(0, remaining);
+      if (nodes.length > remaining) {
+        setScaleLimitNotice(
+          `Merged ${acceptedNodes.length} of ${nodes.length} hosts to stay within the ${COMMUNITY_MAX_NODES}-node Community Edition limit.`
+        );
+      }
+      const laidOutNodes = applyTopologyLayout(acceptedNodes, links, 'hierarchical');
       updateActiveMap((m) => {
-        const mergedNodes = [...m.nodes, ...laidOutNodes];
-        const mergedLinks = [...m.links, ...links];
+        const mergedNodes = [...m.nodes, ...laidOutNodes].slice(0, COMMUNITY_MAX_NODES);
+        const allowedIds = new Set(mergedNodes.map((n) => n.id));
+        const mergedLinks = [...m.links, ...links].filter(
+          (l) => allowedIds.has(l.source) && allowedIds.has(l.target)
+        );
         return {
           ...m,
           nodes: applyTopologyLayout(mergedNodes, mergedLinks, m.layoutMode),
@@ -627,6 +660,19 @@ export default function App() {
         monitorIssueCount={monitorIssueCount}
         packetCaptureActive={packetSniffer.capturing}
       />
+
+      {scaleLimitNotice && (
+        <div className="px-4 py-2 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
+          <span>{scaleLimitNotice}</span>
+          <button
+            type="button"
+            onClick={() => setScaleLimitNotice(null)}
+            className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-[11px] font-medium shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
         {activeView === 'topology' && (

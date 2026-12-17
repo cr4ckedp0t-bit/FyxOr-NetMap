@@ -598,7 +598,7 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
         const agentTargets: MonitorTargetRequest[] = [];
         const previewResults: MonitorHostResult[] = [];
 
-        for (const node of selectedNodes.slice(0, 64)) {
+        for (const node of selectedNodes.slice(0, 100)) {
           const targetHost = (node.ip || node.hostname || '').trim();
           const monitoredServices = cfg.serviceMonitoringEnabled
             ? node.services.filter((s) => s.monitored !== false).slice(0, 8)

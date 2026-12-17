@@ -14,6 +14,13 @@ import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { LocalDiscoveryPoller } from './server/adapters/localPoller';
+import {
+  COMMUNITY_EDITION_LIMITS,
+  type IDiscoveryPoller,
+  type IMetricsStore,
+  type IWorkspaceStore,
+} from './server/adapters/types';
 import {
   probeLiveCaptureCapability,
   startLivePacketCapture,
@@ -22,7 +29,6 @@ import {
 } from './server/liveCapture';
 import { MetricsHistoryStore, type MetricsRange } from './server/metricsHistory';
 import {
-  querySnmpHostMetrics,
   runSnmpSweep,
   type SnmpAuthOptions,
   type SnmpAuthProtocol,
@@ -2396,62 +2402,65 @@ async function createServer() {
     next();
   });
 
-  const metricsStore = new MetricsHistoryStore(isCloudRuntime);
+  const metricsStore: IMetricsStore = new MetricsHistoryStore(isCloudRuntime);
   await metricsStore.init();
 
-  const workspaceStore = new WorkspaceStoreAndDaemon({
+  const discoveryPoller: IDiscoveryPoller = new LocalDiscoveryPoller(
+    async (t: DaemonProbeTarget, allowLocal: boolean, timeoutMs: number): Promise<DaemonProbeOutcome> => {
+      if (!t.host) {
+        return { id: t.id, reachable: false, status: 'unknown', latencyMs: null, skippedReason: 'invalid_target' };
+      }
+      try {
+        const resolved = await resolveTarget(t.host, allowLocal);
+        const ports = t.ports.length > 0 ? t.ports.slice(0, 6) : [22, 53, 80, 443, 8080];
+        const httpsSet = new Set(t.httpsPorts);
+        const httpSet = new Set(t.httpPorts);
+        const checks = await Promise.all(
+          ports.map(async (port) => {
+            if (httpsSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, true, timeoutMs);
+            if (httpSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, false, timeoutMs);
+            const tcp = await probeMonitorPort(resolved.ip, port, timeoutMs);
+            return { ...tcp, httpStatus: null as number | null };
+          })
+        );
+        const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
+        const reachable = alive.length > 0;
+        const latencyMs = reachable
+          ? Math.round(Math.min(...alive.map((c) => c.latencyMs as number)) * 10) / 10
+          : null;
+        const hasHttpFail = checks.some((c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400);
+        const status: DaemonProbeOutcome['status'] = !reachable
+          ? 'down'
+          : hasHttpFail || (latencyMs !== null && latencyMs > t.degradedThresholdMs)
+            ? 'degraded'
+            : 'up';
+        return { id: t.id, reachable, status, latencyMs };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Probe failed';
+        const isCloudPrivate = /private|loopback|reserved|cloud server/i.test(msg);
+        return {
+          id: t.id,
+          reachable: false,
+          status: isCloudPrivate ? 'unknown' : 'down',
+          latencyMs: null,
+          error: msg,
+          skippedReason: isCloudPrivate ? 'cloud_private_ip' : undefined,
+        };
+      }
+    }
+  );
+
+  const workspaceStore: IWorkspaceStore = new WorkspaceStoreAndDaemon({
     isCloudRuntime,
     allowLocalLanScan: () => !isCloudRuntime(),
+    poller: discoveryPoller,
     onMetricSample: (sample) => metricsStore.recordSample(sample),
-    probeTargets: async (targets: DaemonProbeTarget[]): Promise<DaemonProbeOutcome[]> => {
-      const allowLocal = !isCloudRuntime();
-      const timeoutMs = allowLocal ? 650 : 1200;
-      const out: DaemonProbeOutcome[] = [];
-      for (const t of targets.slice(0, 64)) {
-        if (!t.host) {
-          out.push({ id: t.id, reachable: false, status: 'unknown', latencyMs: null, skippedReason: 'invalid_target' });
-          continue;
-        }
-        try {
-          const resolved = await resolveTarget(t.host, allowLocal);
-          const ports = t.ports.length > 0 ? t.ports.slice(0, 6) : [22, 53, 80, 443, 8080];
-          const httpsSet = new Set(t.httpsPorts);
-          const httpSet = new Set(t.httpPorts);
-          const checks = await Promise.all(
-            ports.map(async (port) => {
-              if (httpsSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, true, timeoutMs);
-              if (httpSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, false, timeoutMs);
-              const tcp = await probeMonitorPort(resolved.ip, port, timeoutMs);
-              return { ...tcp, httpStatus: null as number | null };
-            })
-          );
-          const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
-          const reachable = alive.length > 0;
-          const latencyMs = reachable
-            ? Math.round(Math.min(...alive.map((c) => c.latencyMs as number)) * 10) / 10
-            : null;
-          const hasHttpFail = checks.some((c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400);
-          const status: DaemonProbeOutcome['status'] = !reachable
-            ? 'down'
-            : hasHttpFail || (latencyMs !== null && latencyMs > t.degradedThresholdMs)
-              ? 'degraded'
-              : 'up';
-          out.push({ id: t.id, reachable, status, latencyMs });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Probe failed';
-          const isCloudPrivate = /private|loopback|reserved|cloud server/i.test(msg);
-          out.push({
-            id: t.id,
-            reachable: false,
-            status: isCloudPrivate ? 'unknown' : 'down',
-            latencyMs: null,
-            error: msg,
-            skippedReason: isCloudPrivate ? 'cloud_private_ip' : undefined,
-          });
-        }
-      }
-      return out;
-    },
+    probeTargets: (targets: DaemonProbeTarget[]) =>
+      discoveryPoller.probeTargets(targets, {
+        allowLocal: !isCloudRuntime(),
+        concurrency: 12,
+        jitterMs: 20,
+      }),
   });
   await workspaceStore.init();
 
@@ -2459,7 +2468,10 @@ async function createServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.5.0',
+      version: '2.6.0',
+      edition: COMMUNITY_EDITION_LIMITS.edition,
+      limits: COMMUNITY_EDITION_LIMITS,
+      pollerMode: discoveryPoller.mode,
       https: tlsEnabled,
       authRequired: ADMIN_AUTH_ENABLED,
       features: [
@@ -2474,6 +2486,7 @@ async function createServer() {
         'snmp-lldp-cdp',
         'snmpv3',
         'metrics-history-30d',
+        'pluggable-adapters',
         'https',
       ],
     });
@@ -3173,7 +3186,7 @@ async function createServer() {
 
     const allowLocal = isLocalScanPermitted(req);
     const startedAt = Date.now();
-    const targets = rawTargets.slice(0, 64);
+    const targets = rawTargets.slice(0, COMMUNITY_EDITION_LIMITS.maxMonitoredNodes);
     activeMonitorSweepCount += 1;
 
     try {
@@ -3327,30 +3340,18 @@ async function createServer() {
 
       // Record reachability/latency (and optional SNMP CPU/RAM/Bandwidth if enabled on LAN) into 30-day metrics history
       const snmpCfg = workspaceStore.getSnmpTelemetryAuth();
-      const snmpByNodeId = new Map<string, Awaited<ReturnType<typeof querySnmpHostMetrics>>>();
-      if (allowLocal && snmpCfg.enabled) {
-        const reachableIpv4 = results.filter(
-          (r) => r && r.reachable && !r.skippedReason && r.resolvedIp && net.isIPv4(r.resolvedIp)
-        );
-        const snmpConcurrency = 8;
-        for (let i = 0; i < reachableIpv4.length; i += snmpConcurrency) {
-          const batch = reachableIpv4.slice(i, i + snmpConcurrency);
-          const settled = await Promise.all(
-            batch.map(async (item) => ({
-              id: item.id,
-              metrics: await querySnmpHostMetrics(
-                item.resolvedIp!,
-                snmpCfg.auth,
-                snmpCfg.port,
-                1100
-              ).catch(() => null),
-            }))
-          );
-          for (const entry of settled) {
-            if (entry.metrics) snmpByNodeId.set(entry.id, entry.metrics);
-          }
-        }
-      }
+      const snmpByNodeId =
+        allowLocal && snmpCfg.enabled
+          ? await discoveryPoller.querySnmpMetricsBatch(
+              results
+                .filter((r) => r && r.reachable && !r.skippedReason && r.resolvedIp && net.isIPv4(r.resolvedIp))
+                .map((r) => ({ id: r.id, ip: r.resolvedIp! })),
+              snmpCfg.auth,
+              snmpCfg.port,
+              1100,
+              8
+            )
+          : new Map();
 
       const sampleTs = Date.now();
       for (const r of results) {
@@ -3966,6 +3967,18 @@ export class ErrorOverlay extends BaseHTMLElement {}
       console.log(`FyxOr NetMap HTTP->HTTPS redirect listening on http://${BIND_HOST}:${redirectPortRaw}`);
     });
   }
+
+  let shuttingDown = false;
+  const handleGracefulShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void Promise.allSettled([workspaceStore.close(), metricsStore.flushToDisk()]).finally(() => {
+      httpServer.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 2000).unref();
+    });
+  };
+  process.once('SIGINT', handleGracefulShutdown);
+  process.once('SIGTERM', handleGracefulShutdown);
 }
 
 createServer().catch((err) => {

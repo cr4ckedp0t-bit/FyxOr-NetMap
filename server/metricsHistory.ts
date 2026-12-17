@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { SnmpInterfaceCounterSample } from './snmpDiscovery';
+import { COMMUNITY_EDITION_LIMITS, type IMetricsStore } from './adapters/types';
 
 export type MetricsRange = '24h' | '7d' | '30d';
 
@@ -117,7 +118,7 @@ const ROLLUP_30D_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const ROLLUP_BUCKET_MS = 15 * 60 * 1000; // 15-minute buckets -> 2,880 buckets for 30 full days
 const MAX_RAW_24H_POINTS = 1440;
 const MAX_ROLLUP_30D_BUCKETS = 2880;
-const MAX_TRACKED_NODES = 160;
+const MAX_TRACKED_NODES = COMMUNITY_EDITION_LIMITS.maxTrackedMetricNodes;
 const COUNTER_32_WRAP = 4294967296n; // 2^32
 const COUNTER_64_WRAP = 18446744073709551616n; // 2^64
 const MAX_PLAUSIBLE_MBPS = 100_000; // 100 Gbps sanity cap per interface
@@ -158,7 +159,7 @@ function computeCounterDelta(prev: bigint, curr: bigint, is64Bit: boolean): bigi
   return null;
 }
 
-export class MetricsHistoryStore {
+export class MetricsHistoryStore implements IMetricsStore {
   private dataDir: string;
   private filePath: string;
   private nodes = new Map<string, NodeMetricsRecord>();
@@ -219,6 +220,10 @@ export class MetricsHistoryStore {
   }
 
   async flushToDisk(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
     if (this.isCloudRuntime()) return;
     const nodesObj: Record<string, NodeMetricsRecord> = Object.create(null);
     for (const [id, rec] of this.nodes.entries()) {

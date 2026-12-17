@@ -2,7 +2,7 @@
 
 **Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 Layer-2 discovery tool, 24/7 host monitor, 30-day metrics historian, and live NIC packet analyzer.**
 
-![Version](https://img.shields.io/badge/version-2.5.0-06b6d4?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.6.0-06b6d4?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)
 ![Node](https://img.shields.io/badge/node-%3E%3D18.19-339933?style=flat-square)
 ![TypeScript](https://img.shields.io/badge/TypeScript-React%20%2B%20Express%20%2B%20Three.js-3178c6?style=flat-square)
@@ -121,12 +121,11 @@ For vulnerability reporting, see [SECURITY.md](SECURITY.md).
 
 ## Architecture & Scalability
 
-FyxOr NetMap uses flat atomic JSON files (`workspace-store.json` + `metrics-history.json`), which stays fast and zero-dependency up to **~150–250 nodes**.
+**FyxOr NetMap Community (MIT)** is optimized for zero-dependency, single-host deployments up to **100 nodes per map** using coalesced atomic JSON storage (`workspace-store.json` + `metrics-history.json`), bounded 12-worker concurrent polling with anti-burst jitter, and paginated host/service tables.
 
-### Roadmap
-- [ ] Embedded SQLite backend option for 500–5,000+ node deployments
-- [ ] Hub-and-Collector federation mode (`--collector` / `--hub`) for multi-site / multi-VLAN aggregation
-- [ ] NetFlow / sFlow passive flow ingestion
+The backend is built around three pluggable adapter interfaces (`IWorkspaceStore`, `IMetricsStore`, `IDiscoveryPoller`) in `server/adapters/types.ts` designed to cleanly support **NetMap ENT** (commercial distributed edition for 5,000–50,000+ nodes with PostgreSQL + TimescaleDB, outbound mTLS Remote Collectors, and RBAC/SSO).
+
+See [docs/ENT_ARCHITECTURE.md](docs/ENT_ARCHITECTURE.md) for the full scaling blueprint.
 
 ---
 

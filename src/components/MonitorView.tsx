@@ -218,6 +218,9 @@ export function MonitorView({
   const [query, setQuery] = useState('');
   const [hostFilter, setHostFilter] = useState<'all' | 'issues' | NodeStatus>('all');
   const [serviceFilter, setServiceFilter] = useState<'all' | 'issues' | 'open' | 'closed'>('all');
+  const [hostPage, setHostPage] = useState(1);
+  const [servicePage, setServicePage] = useState(1);
+  const MONITOR_PAGE_SIZE = 25;
   const [eventScope, setEventScope] = useState<'map' | 'all'>('map');
   const [severityFilter, setSeverityFilter] = useState<'all' | MonitorSeverity>('all');
 
@@ -446,6 +449,27 @@ export function MonitorView({
       );
     });
   }, [serviceRows, query, serviceFilter]);
+
+  useEffect(() => {
+    setHostPage(1);
+    setServicePage(1);
+  }, [query, hostFilter, serviceFilter, map.id]);
+
+  const totalHostPages = Math.max(1, Math.ceil(filteredNodes.length / MONITOR_PAGE_SIZE));
+  const safeHostPage = Math.min(hostPage, totalHostPages);
+  const hostPageStart = (safeHostPage - 1) * MONITOR_PAGE_SIZE;
+  const pagedNodes = useMemo(
+    () => filteredNodes.slice(hostPageStart, hostPageStart + MONITOR_PAGE_SIZE),
+    [filteredNodes, hostPageStart]
+  );
+
+  const totalServicePages = Math.max(1, Math.ceil(filteredServices.length / MONITOR_PAGE_SIZE));
+  const safeServicePage = Math.min(servicePage, totalServicePages);
+  const servicePageStart = (safeServicePage - 1) * MONITOR_PAGE_SIZE;
+  const pagedServices = useMemo(
+    () => filteredServices.slice(servicePageStart, servicePageStart + MONITOR_PAGE_SIZE),
+    [filteredServices, servicePageStart]
+  );
 
   const filteredEvents = useMemo(() => {
     return events.filter((e) => {
@@ -1372,7 +1396,7 @@ export function MonitorView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-neutral-800">
-                      {filteredNodes.map((node) => {
+                      {pagedNodes.map((node) => {
                         const statusMeta = STATUS_META[node.status];
                         const chipStyle = ROLE_CHIP_STYLES[node.role];
                         const isChecking = checkingNodeIds.includes(node.id);
@@ -1488,6 +1512,34 @@ export function MonitorView({
                       })}
                     </tbody>
                   </table>
+                  {filteredNodes.length > MONITOR_PAGE_SIZE && (
+                    <div className="px-4 py-2.5 border-t border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-neutral-900/50 flex items-center justify-between text-xs text-slate-600 dark:text-zinc-400">
+                      <span className="font-mono tabular-nums">
+                        Showing {hostPageStart + 1}–{Math.min(hostPageStart + MONITOR_PAGE_SIZE, filteredNodes.length)} of {filteredNodes.length} hosts
+                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeHostPage <= 1}
+                          onClick={() => setHostPage((p) => Math.max(1, p - 1))}
+                          className="h-7 px-2.5 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          Prev
+                        </button>
+                        <span className="px-2 font-mono tabular-nums">
+                          {safeHostPage} / {totalHostPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeHostPage >= totalHostPages}
+                          onClick={() => setHostPage((p) => Math.min(totalHostPages, p + 1))}
+                          className="h-7 px-2.5 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )
             ) : filteredServices.length === 0 ? (
@@ -1513,7 +1565,7 @@ export function MonitorView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-neutral-800">
-                    {filteredServices.map(({ node, svc, index }) => {
+                    {pagedServices.map(({ node, svc, index }) => {
                       const healthy = isServiceHealthy(svc);
                       const isChecking = checkingNodeIds.includes(node.id);
                       const isSvcPolled =
@@ -1647,6 +1699,34 @@ export function MonitorView({
                     })}
                   </tbody>
                 </table>
+                {filteredServices.length > MONITOR_PAGE_SIZE && (
+                  <div className="px-4 py-2.5 border-t border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-neutral-900/50 flex items-center justify-between text-xs text-slate-600 dark:text-zinc-400">
+                    <span className="font-mono tabular-nums">
+                      Showing {servicePageStart + 1}–{Math.min(servicePageStart + MONITOR_PAGE_SIZE, filteredServices.length)} of {filteredServices.length} services
+                    </span>
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeServicePage <= 1}
+                        onClick={() => setServicePage((p) => Math.max(1, p - 1))}
+                        className="h-7 px-2.5 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Prev
+                      </button>
+                      <span className="px-2 font-mono tabular-nums">
+                        {safeServicePage} / {totalServicePages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeServicePage >= totalServicePages}
+                        onClick={() => setServicePage((p) => Math.min(totalServicePages, p + 1))}
+                        className="h-7 px-2.5 rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
