@@ -1,0 +1,23 @@
+services:
+  fyxor-netmap:
+    build: .
+    container_name: fyxor-netmap
+    restart: unless-stopped
+    # Host networking allows L2 ARP neighbor lookups, ICMP ping sweeps,
+    # SNMPv2c/v3 discovery, and live NIC packet capture on your LAN.
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      - PORT=3000
+      - HOST=0.0.0.0
+      - FYXOR_ALLOW_LOCAL_SCAN=1
+      - FYXOR_DATA_DIR=/data
+      # Uncomment to require an admin password for write/scan/capture operations:
+      # - FYXOR_ADMIN_PASSWORD=change-me-to-a-strong-password
+    volumes:
+      - fyxor_data:/data
+
+volumes:
+  fyxor_data:

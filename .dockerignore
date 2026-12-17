@@ -1,0 +1,31 @@
+# Dependencies & build outputs
+node_modules
+dist
+dev-dist
+release
+
+# Git & local tooling
+.git
+.gitignore
+.aistudio
+
+# Secrets, environment files & TLS material
+.env
+.env.*
+!.env.example
+certs
+ssl
+tls
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+
+# Runtime data & archives
+workspace-store.json*
+metrics-history.json*
+*.zip
+*.tar.gz
+*.log

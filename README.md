@@ -1,0 +1,121 @@
+# FyxOr NetMap
+
+**Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 Layer-2 discovery tool, 24/7 host monitor, 30-day metrics historian, and live NIC packet analyzer.**
+
+![Version](https://img.shields.io/badge/version-2.5.0-06b6d4?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)
+![Node](https://img.shields.io/badge/node-%3E%3D18.19-339933?style=flat-square)
+![TypeScript](https://img.shields.io/badge/TypeScript-React%20%2B%20Express%20%2B%20Three.js-3178c6?style=flat-square)
+
+FyxOr NetMap is built to stay slim, fast, and single-runtime: no Postgres, no InfluxDB, no RabbitMQ, and no heavyweight agent stack. Deploy it on a spare Linux mini-PC, homelab server, Raspberry Pi, Docker host, or Linux workstation via Electron.
+
+---
+
+## Key Features
+
+- **Interactive 2D Topology Canvas**: Force-directed, hierarchical, radial, and subnet-grid layouts, shortest-path tracing, inline host/link inspection, VLAN & role filtering, and dual light/dark themes.
+- **3D Network Walkthrough & `.glb` Export**: Explore your discovered infrastructure in an interactive Three.js 3D environment and export models directly to `.glb` (glTF binary).
+- **Zero-Agent LAN Discovery**: Combines ARP neighbor tables, ICMP ping sweeps, SSDP/UPnP, mDNS/Bonjour, Avahi, TCP port scanning (up to full 65,535 range), and OUI vendor fingerprinting to discover workstations, servers, phones, IoT devices, and Smart TVs.
+- **SNMPv2c & SNMPv3 (USM) Layer-2 Discovery**: Pure-Node RFC 3414 / RFC 7860 / RFC 3826 implementation (`noAuthNoPriv`, `authNoPriv`, `authPriv` with HMAC-SHA-256/SHA-1/MD5 + AES-128-CFB) to map `IF-MIB` switch interfaces, **LLDP** & **CDP** neighbor links, and `BRIDGE-MIB` MAC-to-port forwarding tables.
+- **24/7 Background Monitor Daemon & Webhooks**: Continuous server-side TCP/HTTP/HTTPS monitoring with anti-flap cooldowns and outbound alerts to **Discord**, **Slack**, **ntfy**, or custom JSON webhooks.
+- **30-Day Historical Metrics**: Disk-backed rolling time-series store (`24h` 1-minute resolution + `30d` 15-minute rollups) graphing **Interface Bandwidth (64-bit Rx/Tx Mbps)**, **Latency (Avg / P95 / Max)**, **Uptime %**, and **CPU & Memory Utilization (%)** with per-interface breakdowns and CSV export.
+- **Live NIC Packet Capture**: Real-time `tcpdump` SSE stream with protocol presets, IPv4/port filters, packet drill-down, and traffic timeline—running safely without running the Node server as root via Linux `setcap`.
+- **Import & Export**: Import `nmap` XML/greppable scans, Cisco/network CLI dumps, or JSON topologies; export JSON, SVG, PNG, CSV, or `.glb`.
+
+---
+
+## Quick Start
+
+### Option 1: Headless Linux Server (`systemd` + HTTPS)
+
+Recommended for dedicated homelab servers (Ubuntu 24.04 / Debian / Fedora, Node.js 18.19+):
+
+```bash
+chmod +x install-linux.sh
+./install-linux.sh --headless --https --port 34710
+```
+
+The installer builds the single-file production server (`dist/server.mjs`), generates a TLS certificate (using `mkcert` if installed, or OpenSSL fallback), configures a hardened `systemd` service (`fyxor-netmap`), and starts listening on your LAN.
+
+### Option 2: Linux Desktop App (Workstation / Electron)
+
+Install locally as a desktop app with menu launcher:
+
+```bash
+chmod +x install-linux.sh
+./install-linux.sh --electron
+```
+
+### Option 3: Docker / Docker Compose
+
+```bash
+docker compose up -d
+```
+
+> **Note:** `docker-compose.yml` uses `network_mode: host` so ARP, mDNS, SSDP, and SNMP discovery can reach your physical LAN. Persistent maps and 30-day metrics are stored in the `fyxor_data` volume (`/data`).
+
+### Option 4: Local Development
+
+```bash
+npm install
+FYXOR_ALLOW_LOCAL_SCAN=1 npm run dev
+```
+
+Open `http://localhost:3000`.
+
+---
+
+## Enabling Live NIC Packet Capture (Non-Root)
+
+Live packet capture uses `tcpdump` without running FyxOr NetMap as `root`. Grant minimal Linux capture capabilities to `tcpdump`:
+
+```bash
+sudo apt-get install -y tcpdump
+sudo setcap cap_net_raw,cap_net_admin=eip $(command -v tcpdump)
+```
+
+---
+
+## Environment Variables
+
+See [`.env.example`](.env.example) for a complete template.
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `3000` | HTTP or HTTPS listen port |
+| `HOST` | `0.0.0.0` | Network bind interface |
+| `FYXOR_ALLOW_LOCAL_SCAN` | *(auto on loopback)* | Set to `1` to permit LAN scanning, SNMPv2c/v3 discovery, and live NIC capture from LAN clients |
+| `FYXOR_ADMIN_PASSWORD` | *(disabled)* | Optional server passcode enabling `scrypt` + HMAC-SHA256 session authentication (recommended when `HOST=0.0.0.0`) |
+| `FYXOR_DATA_DIR` | `~/.local/share/fyxor-netmap` | Directory for `workspace-store.json` and `metrics-history.json` (`0600` permissions) |
+| `FYXOR_HTTPS_CERT` | *(unset)* | Path to PEM certificate file for native TLS |
+| `FYXOR_HTTPS_KEY` | *(unset)* | Path to PEM private key file for native TLS |
+| `FYXOR_HTTPS_CA` | *(unset)* | Optional PEM CA chain file |
+| `FYXOR_HTTPS_REDIRECT_PORT` | *(unset)* | Optional HTTP port that 308-redirects to HTTPS |
+
+---
+
+## Security & Hardening
+
+- **Optional Passcode Auth**: Set `FYXOR_ADMIN_PASSWORD` to require sign-in via `scrypt` + `timingSafeEqual` and short-lived HMAC-SHA256 Bearer tokens, with 30-second single-use tickets for SSE streams and archive downloads.
+- **Credential Redaction**: Server-stored SNMPv3 passphrases and SNMPv2c community strings are saved with `0600` file permissions and are never returned to browsers.
+- **SSRF & Origin Protection**: Webhook targets validate DNS resolution against IPv4, IPv6, and NAT64 private/metadata ranges with strict TLS verification (`rejectUnauthorized: true`); API routes enforce `Origin` / `Sec-Fetch-Site` checks and per-category rate limits.
+- **Strict Archive Filtering**: Package downloads automatically exclude `.env*`, certificates, private keys, `workspace-store.json`, and `metrics-history.json`.
+
+For vulnerability reporting, see [SECURITY.md](SECURITY.md).
+
+---
+
+## Architecture & Scalability
+
+FyxOr NetMap uses flat atomic JSON files (`workspace-store.json` + `metrics-history.json`), which stays fast and zero-dependency up to **~150–250 nodes**.
+
+### Roadmap
+- [ ] Embedded SQLite backend option for 500–5,000+ node deployments
+- [ ] Hub-and-Collector federation mode (`--collector` / `--hub`) for multi-site / multi-VLAN aggregation
+- [ ] NetFlow / sFlow passive flow ingestion
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

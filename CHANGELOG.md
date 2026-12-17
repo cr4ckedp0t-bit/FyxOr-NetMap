@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to **FyxOr NetMap** are documented in this file.
+
+## [2.5.0] - 2026-12-17
+
+### Added
+- **SNMPv3 (USM) Support**: Pure-Node RFC 3414 / RFC 7860 / RFC 3826 implementation (`noAuthNoPriv`, `authNoPriv`, `authPriv` with HMAC-SHA-256/SHA-1/MD5 and AES-128-CFB) for both Layer-2 switch discovery and background telemetry polling.
+- **30-Day Historical Metrics**: Disk-backed rolling time-series store (`metrics-history.json`, `0600` permissions) retaining 24h 1-minute samples and 30-day 15-minute rollups for **Bandwidth (64-bit IF-MIB Rx/Tx Mbps)**, **Latency (Avg/P95/Max)**, **Uptime %**, and **CPU & Memory (%)**.
+- **Interactive History & Telemetry UI**: New **Monitor → 30-Day History** view with `24h | 7d | 30d` switcher, interactive SVG crosshair charts, per-interface live throughput table, inline host CPU/bandwidth summaries, and CSV export.
+- **Docker & Repository Tooling**: Multi-stage `Dockerfile`, `docker-compose.yml`, GitHub Actions CI workflow, issue/PR templates, `README.md`, `LICENSE`, and `CONTRIBUTING.md`.
+
+### Security
+- Server-stored SNMPv3 passphrases and SNMPv2c community strings are persisted only on disk (`0600`) and redacted from all workspace API responses.
+- Excluded `metrics-history.json` and `.tmp` files from `.zip` and `.tar.gz` bundle downloads.
+
+## [2.4.0] - 2026-12-16
+
+### Added
+- **Server-Side Workspace Persistence & 24/7 Background Monitor Daemon**: Maps, daemon schedules, and alert channels persist on disk (`workspace-store.json`) and continue monitoring with all browser tabs closed.
+- **Outbound Alert Webhooks**: Discord, Slack, ntfy, and generic JSON webhook notifications with anti-flap cooldowns and recovery alerts.
+- **Live NIC Packet Capture**: Real-time `tcpdump` SSE capture stream (defaulting to Live NIC) with protocol presets and host/port filtering.
+- **SNMPv2c / LLDP / CDP / BRIDGE-MIB Discovery**: Automatic switch interface, neighbor link, and MAC-to-port topology mapping.
+- **Security Hardening**: Optional `FYXOR_ADMIN_PASSWORD` session auth (`scrypt` + HMAC-SHA256 + 30s single-use tickets), IPv6/NAT64 SSRF webhook filtering, strict TLS validation, route rate limiting, CSP/CORP headers, and hardened `systemd` unit generation in `install-linux.sh`.
+
+## [2.3.x]
+
+### Added
+- Interactive 2D topology canvas (force, hierarchical, radial, subnet grid) and Three.js 3D Walkthrough with `.glb` export.
+- Zero-agent LAN discovery (ARP, ICMP, SSDP/UPnP, mDNS/Bonjour, Avahi, TCP port scan, OUI vendor fingerprinting).
+- Native HTTPS/TLS support and Linux installer (`--headless` & `--electron`).

@@ -1,8 +1,37 @@
+# Dependencies & build output
 node_modules/
 build/
 dist/
+dev-dist/
+release/
 coverage/
+
+# OS & editor files
 .DS_Store
+Thumbs.db
+*.swp
 *.log
-.env*
+
+# Environment & secrets
+.env
+.env.*
 !.env.example
+
+# Local TLS certificates & runtime state
+certs/
+ssl/
+tls/
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+workspace-store.json
+workspace-store.json.tmp
+metrics-history.json
+metrics-history.json.tmp
+
+# Packaged release archives
+*.zip
+*.tar.gz
