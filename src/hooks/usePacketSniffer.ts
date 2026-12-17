@@ -122,7 +122,8 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
   const refreshLiveCapability = useCallback(async () => {
     try {
       const res = await apiFetch('/api/packets/capabilities?refresh=1', { cache: 'no-store' });
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         const cap = (await res.json()) as LiveCaptureCapability;
         setLiveCapability(cap);
         if (cap.interfaces.length > 0) {
@@ -132,13 +133,31 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
               : cap.interfaces[0].name
           );
         }
+        return;
       }
+
+      let serverErr = '';
+      if (contentType.includes('application/json')) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        serverErr = errBody.error ?? '';
+      }
+      setLiveCapability({
+        available: false,
+        binary: null,
+        canCapture: false,
+        reason:
+          res.status === 401
+            ? 'Unlock the server passcode first to check host packet capture capability.'
+            : serverErr ||
+              `Server returned HTTP ${res.status} while checking packet capture capability (rebuild & restart the FyxOr server if recently updated).`,
+        interfaces: [],
+      });
     } catch {
       setLiveCapability({
         available: false,
         binary: null,
         canCapture: false,
-        reason: 'Unable to check host packet capture capability.',
+        reason: 'Unable to reach FyxOr NetMap backend to check packet capture capability. Verify the server is running.',
         interfaces: [],
       });
     }
@@ -229,6 +248,7 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
       if (cancelled) return;
       const es = new EventSource(`/api/packets/stream?${params.toString()}`);
       eventSourceRef.current = es;
+      let terminalStatusReceived = false;
 
       es.addEventListener('status', (evt) => {
         try {
@@ -238,6 +258,7 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
           };
           setLiveStatusMessage(data.message);
           if (data.state === 'error' || data.state === 'closed') {
+            terminalStatusReceived = true;
             es.close();
             if (eventSourceRef.current === es) {
               eventSourceRef.current = null;
@@ -268,12 +289,42 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
       });
 
       es.onerror = () => {
-        setLiveStatusMessage('Live capture stream disconnected. Check host tcpdump permissions or click Start.');
         es.close();
         if (eventSourceRef.current === es) {
           eventSourceRef.current = null;
         }
         setCapturing(false);
+        if (terminalStatusReceived || cancelled) return;
+
+        void (async () => {
+          try {
+            const res = await apiFetch('/api/packets/capabilities?refresh=1', { cache: 'no-store' });
+            if (cancelled) return;
+            if (res.status === 401) {
+              setLiveStatusMessage('Authentication required to start live packet capture.');
+              return;
+            }
+            if (res.status === 429) {
+              setLiveStatusMessage('Too many live capture attempts. Wait a few seconds and click Start.');
+              return;
+            }
+            if (res.ok) {
+              const cap = (await res.json()) as LiveCaptureCapability;
+              setLiveCapability(cap);
+              if (!cap.canCapture && cap.reason) {
+                setLiveStatusMessage(cap.reason);
+                return;
+              }
+            }
+          } catch {
+            // fall back to generic message below
+          }
+          if (!cancelled) {
+            setLiveStatusMessage(
+              'Live capture stream disconnected. Check host tcpdump permissions (or systemd AmbientCapabilities) and FYXOR_ALLOW_LOCAL_SCAN=1.'
+            );
+          }
+        })();
       };
     })();
 

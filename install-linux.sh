@@ -9,22 +9,52 @@ PORT="${FYXOR_PORT:-34710}"
 WITH_ELECTRON=0
 WITH_HTTPS=0
 SERVER_MODE=0
+FORCE_REBUILD=0
+CLI_ADMIN_PASSWORD="${FYXOR_ADMIN_PASSWORD:-}"
 CERT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/fyxor-netmap/certs"
 CERT_FILE=""
 KEY_FILE=""
 
-for arg in "$@"; do
-  case "$arg" in
-    --electron) WITH_ELECTRON=1 ;;
-    --https) WITH_HTTPS=1 ;;
-    --server) SERVER_MODE=1 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --electron) WITH_ELECTRON=1; shift ;;
+    --https) WITH_HTTPS=1; shift ;;
+    --server|--headless) SERVER_MODE=1; shift ;;
+    --rebuild) FORCE_REBUILD=1; shift ;;
+    --port)
+      PORT="${2:-}"
+      if [ -z "${PORT}" ]; then
+        echo "Error: --port requires a port number." >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    --port=*)
+      PORT="${1#*=}"
+      shift
+      ;;
+    --password)
+      CLI_ADMIN_PASSWORD="${2:-}"
+      shift 2
+      ;;
+    --password=*)
+      CLI_ADMIN_PASSWORD="${1#*=}"
+      shift
+      ;;
     -h|--help)
-      echo "Usage: ./install-linux.sh [--electron] [--https] [--server]"
+      echo "Usage: ./install-linux.sh [--server|--headless] [--https] [--port PORT] [--password PASS] [--electron] [--rebuild]"
       echo "  Installs FyxOr NetMap locally with desktop menu launcher (~/.local/bin/fyxor-netmap)."
-      echo "  --electron   Also installs native Electron wrapper dependencies in desktop/."
-      echo "  --https      Generates a local SAN TLS certificate and enables native HTTPS (TLS 1.2+)."
-      echo "  --server     Installs and starts a headless systemd background service (HOST=0.0.0.0)."
+      echo "  --server, --headless  Installs and starts a headless systemd background service (HOST=0.0.0.0)."
+      echo "  --https               Generates a local SAN TLS certificate and enables native HTTPS (TLS 1.2+)."
+      echo "  --port PORT           Listen port (default: 34710)."
+      echo "  --password PASS       Sets FYXOR_ADMIN_PASSWORD in .env (otherwise prompts interactively in server mode)."
+      echo "  --electron            Also installs native Electron wrapper dependencies in desktop/."
+      echo "  --rebuild             Force a fresh production rebuild of dist/."
       exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (use --help for usage)" >&2
+      exit 1
       ;;
   esac
 done
@@ -40,15 +70,27 @@ if ! command -v npm >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Installing FyxOr NetMap runtime dependencies in ${APP_DIR}..."
+echo "==> Checking FyxOr NetMap dependencies & build in ${APP_DIR}..."
 cd "${APP_DIR}"
 export npm_config_legacy_peer_deps=true
-npm install --omit=dev --no-audit --no-fund
 
-if [ ! -f "${APP_DIR}/dist/index.html" ] || [ ! -f "${APP_DIR}/dist/server.mjs" ]; then
-  echo "==> Building application bundle..."
+NEEDS_BUILD=0
+if [ "${FORCE_REBUILD}" -eq 1 ] || [ ! -f "${APP_DIR}/dist/index.html" ] || [ ! -f "${APP_DIR}/dist/server.mjs" ]; then
+  NEEDS_BUILD=1
+elif [ -f "${APP_DIR}/server.ts" ] && [ "${APP_DIR}/server.ts" -nt "${APP_DIR}/dist/server.mjs" ]; then
+  NEEDS_BUILD=1
+elif [ -f "${APP_DIR}/package.json" ] && [ "${APP_DIR}/package.json" -nt "${APP_DIR}/dist/server.mjs" ]; then
+  NEEDS_BUILD=1
+elif [ -d "${APP_DIR}/src" ] && [ -n "$(find "${APP_DIR}/src" "${APP_DIR}/server" -type f -newer "${APP_DIR}/dist/server.mjs" 2>/dev/null | head -n 1)" ]; then
+  NEEDS_BUILD=1
+fi
+
+if [ "${NEEDS_BUILD}" -eq 1 ]; then
+  echo "==> Source changes detected (or missing dist/); installing dependencies & rebuilding..."
   npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
   npm run build
+else
+  npm install --omit=dev --no-audit --no-fund
 fi
 
 if [ "${WITH_ELECTRON}" -eq 1 ]; then
@@ -311,6 +353,52 @@ fi
 if [ "${SERVER_MODE}" -eq 1 ]; then
   NODE_BIN=$(command -v node)
   RUN_USER="${SUDO_USER:-$(id -un)}"
+  RUN_GROUP="$(id -gn "${RUN_USER}" 2>/dev/null || echo "${RUN_USER}")"
+  ENV_FILE="${APP_DIR}/.env"
+
+  # Ensure .env exists (seeded from .env.example if present) and configure FYXOR_ADMIN_PASSWORD
+  EXISTING_PW=""
+  if [ -f "${ENV_FILE}" ]; then
+    EXISTING_PW=$(grep -E '^FYXOR_ADMIN_PASSWORD=' "${ENV_FILE}" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)
+  fi
+
+  NEW_PW=""
+  if [ -n "${CLI_ADMIN_PASSWORD}" ]; then
+    NEW_PW="${CLI_ADMIN_PASSWORD}"
+  elif [ -z "${EXISTING_PW}" ] && [ -t 0 ]; then
+    echo ""
+    echo "==> Remote Access Password Setup"
+    echo "    Set an admin password to require login from LAN browsers (recommended when binding 0.0.0.0)."
+    read -r -s -p "    Enter admin password (leave blank to skip): " PW_ONE
+    echo ""
+    if [ -n "${PW_ONE}" ]; then
+      read -r -s -p "    Confirm admin password: " PW_TWO
+      echo ""
+      if [ "${PW_ONE}" != "${PW_TWO}" ]; then
+        echo "Error: Passwords did not match. Re-run the installer to try again." >&2
+        exit 1
+      fi
+      NEW_PW="${PW_ONE}"
+    fi
+  fi
+
+  if [ -n "${NEW_PW}" ]; then
+    if [ ! -f "${ENV_FILE}" ]; then
+      printf '# FyxOr NetMap server environment\n' > "${ENV_FILE}"
+    fi
+    TMP_ENV=$(mktemp)
+    grep -v -E '^(#\s*)?FYXOR_ADMIN_PASSWORD=' "${ENV_FILE}" > "${TMP_ENV}" || true
+    printf 'FYXOR_ADMIN_PASSWORD=%s\n' "${NEW_PW}" >> "${TMP_ENV}"
+    mv "${TMP_ENV}" "${ENV_FILE}"
+    chmod 600 "${ENV_FILE}"
+    sudo chown "${RUN_USER}:${RUN_GROUP}" "${ENV_FILE}" 2>/dev/null || true
+    EXISTING_PW="${NEW_PW}"
+    echo "==> Saved FYXOR_ADMIN_PASSWORD to ${ENV_FILE} (permissions 600)."
+  elif [ -f "${ENV_FILE}" ]; then
+    sudo chmod 600 "${ENV_FILE}" 2>/dev/null || chmod 600 "${ENV_FILE}" || true
+    sudo chown "${RUN_USER}:${RUN_GROUP}" "${ENV_FILE}" 2>/dev/null || true
+  fi
+
   TLS_ENV_LINES=""
   if [ "${WITH_HTTPS}" -eq 1 ]; then
     TLS_ENV_LINES="Environment=FYXOR_HTTPS_CERT=${CERT_FILE}
@@ -328,17 +416,18 @@ Wants=network-online.target
 Type=simple
 User=${RUN_USER}
 WorkingDirectory=${APP_DIR}
+EnvironmentFile=-${ENV_FILE}
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=${PORT}
 Environment=FYXOR_ALLOW_LOCAL_SCAN=true
-# Optional: uncomment to require a browser passcode on your LAN server
-# Environment=FYXOR_ADMIN_PASSWORD=your-strong-passcode
 ${TLS_ENV_LINES}
 ExecStart=${NODE_BIN} ${APP_DIR}/dist/server.mjs
 Restart=on-failure
 RestartSec=3
-# Systemd hardening (NoNewPrivileges is intentionally omitted so tcpdump setcap works)
+# Grant minimal packet-capture capabilities so live NIC tcpdump works under systemd hardening
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 PrivateTmp=true
 ProtectSystem=full
 ProtectKernelTunables=true
@@ -355,18 +444,46 @@ SVCEOF
   sudo systemctl daemon-reload
   sudo systemctl enable --now fyxor-netmap
   sudo systemctl restart fyxor-netmap
+
+  HEALTH_JSON=""
+  for _ in $(seq 1 30); do
+    if [ "${SCHEME}" = "https" ] && [ -f "${CERT_FILE}" ]; then
+      HEALTH_JSON=$(node -e "const https=require('node:https'),fs=require('node:fs');const req=https.get({host:'127.0.0.1',port:Number('${PORT}'),path:'/api/health',ca:fs.readFileSync('${CERT_FILE}'),timeout:1000},r=>{let d='';r.on('data',c=>d+=c);r.on('end',()=>{if(r.statusCode>=200&&r.statusCode<400){process.stdout.write(d);process.exit(0);}process.exit(1);});});req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1);});" 2>/dev/null || true)
+    else
+      HEALTH_JSON=$(node -e "fetch('http://127.0.0.1:${PORT}/api/health').then(async r=>{if(!r.ok)process.exit(1);process.stdout.write(await r.text());}).catch(()=>process.exit(1))" 2>/dev/null || true)
+    fi
+    if [ -n "${HEALTH_JSON}" ]; then
+      break
+    fi
+    sleep 0.3
+  done
+
+  if [ -z "${HEALTH_JSON}" ]; then
+    echo ""
+    echo "Warning: fyxor-netmap service did not answer /api/health on port ${PORT}. Recent logs:" >&2
+    sudo journalctl -u fyxor-netmap -n 25 --no-pager >&2 || true
+    exit 1
+  fi
+
+  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.0")
+  LIVE_AUTH=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(d.authRequired?'ENABLED':'DISABLED');" 2>/dev/null || echo "UNKNOWN")
+  TCPDUMP_STATUS="not installed (run: sudo apt-get install -y tcpdump)"
+  if command -v tcpdump >/dev/null 2>&1; then
+    TCPDUMP_STATUS="ready ($(command -v tcpdump) via systemd AmbientCapabilities)"
+  fi
+
   FIRST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
   echo ""
-  echo "FyxOr NetMap v2.5.0 headless server is running!"
+  echo "FyxOr NetMap v${LIVE_VERSION} headless server is running!"
   echo "  - Open in any LAN browser: ${SCHEME}://${FIRST_IP:-<server-ip>}:${PORT}"
+  echo "  - Password login:          ${LIVE_AUTH} (config: ${ENV_FILE})"
+  echo "  - Live NIC capture:        ${TCPDUMP_STATUS}"
   if [ "${WITH_HTTPS}" -eq 1 ]; then
-    echo "  - TLS certificate: ${CERT_FILE}"
-    echo "  - Tip: import server.crt into your browser/OS trust store to remove self-signed warnings."
+    echo "  - TLS certificate:         ${CERT_FILE}"
   fi
-  echo "  - Optional live NIC capture: sudo apt-get install -y tcpdump && sudo setcap cap_net_raw,cap_net_admin=eip \$(command -v tcpdump)"
 else
   echo ""
-  echo "FyxOr NetMap v2.5.0 installed successfully!"
+  echo "FyxOr NetMap v2.6.0 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then

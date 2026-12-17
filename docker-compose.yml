@@ -14,8 +14,7 @@ services:
       - HOST=0.0.0.0
       - FYXOR_ALLOW_LOCAL_SCAN=1
       - FYXOR_DATA_DIR=/data
-      # Uncomment to require an admin password for write/scan/capture operations:
-      # - FYXOR_ADMIN_PASSWORD=change-me-to-a-strong-password
+      - FYXOR_ADMIN_PASSWORD=${FYXOR_ADMIN_PASSWORD:-}
     volumes:
       - fyxor_data:/data
 

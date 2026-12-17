@@ -1,3 +1,4 @@
+import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { execFile, spawn } from 'node:child_process';
@@ -41,6 +42,9 @@ const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.basename(__dirname) === 'dist' ? path.resolve(__dirname, '..') : __dirname;
+
+// Load .env from the app root without overriding explicit process/systemd environment variables
+dotenv.config({ path: path.join(ROOT_DIR, '.env') });
 
 const PORT = Number(process.env.PORT) || 3000;
 const BIND_HOST = process.env.HOST?.trim() || '0.0.0.0';
@@ -170,9 +174,14 @@ function isLoopbackClient(req: Request): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
+function isEnvTruthy(value: string | undefined): boolean {
+  const norm = (value ?? '').trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes';
+}
+
 function isLocalScanPermitted(req: Request): boolean {
   if (isCloudRuntime()) return false;
-  return isLoopbackClient(req) || process.env.FYXOR_ALLOW_LOCAL_SCAN === 'true';
+  return isLoopbackClient(req) || isEnvTruthy(process.env.FYXOR_ALLOW_LOCAL_SCAN);
 }
 
 async function resolveTarget(
@@ -3702,7 +3711,9 @@ async function createServer() {
         available: false,
         binary: null,
         canCapture: false,
-        reason: 'Live NIC packet capture is available on a self-hosted Linux FyxOr NetMap server.',
+        reason: isCloudRuntime()
+          ? 'Live NIC packet capture is available on a self-hosted Linux FyxOr NetMap server.'
+          : 'Remote LAN live packet capture requires FYXOR_ALLOW_LOCAL_SCAN=1 (or =true) on the FyxOr server.',
         interfaces: [],
       });
       return;
@@ -3715,7 +3726,11 @@ async function createServer() {
   app.post('/api/packets/ticket', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isLocalScanPermitted(req)) {
-      res.status(403).json({ error: 'Live NIC packet capture is disabled in cloud preview mode.' });
+      res.status(403).json({
+        error: isCloudRuntime()
+          ? 'Live NIC packet capture is disabled in cloud preview mode.'
+          : 'Remote LAN live capture requires FYXOR_ALLOW_LOCAL_SCAN=1 on the host server.',
+      });
       return;
     }
     if (!checkPacketsRateLimit(req)) {
@@ -3728,7 +3743,11 @@ async function createServer() {
 
   app.get('/api/packets/stream', async (req: Request, res: Response) => {
     if (!isLocalScanPermitted(req)) {
-      res.status(403).json({ error: 'Live NIC packet capture is disabled in cloud preview mode.' });
+      res.status(403).json({
+        error: isCloudRuntime()
+          ? 'Live NIC packet capture is disabled in cloud preview mode.'
+          : 'Remote LAN live capture requires FYXOR_ALLOW_LOCAL_SCAN=1 on the host server.',
+      });
       return;
     }
     if (!checkPacketsRateLimit(req)) {
@@ -3914,6 +3933,9 @@ export class ErrorOverlay extends BaseHTMLElement {}
         },
       })
     );
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     app.get('/{*splat}', (_req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
@@ -3932,7 +3954,10 @@ export class ErrorOverlay extends BaseHTMLElement {}
 
   httpServer.listen(PORT, BIND_HOST, () => {
     const proto = tlsEnabled ? 'https' : 'http';
-    console.log(`FyxOr NetMap server listening on ${proto}://${BIND_HOST}:${PORT}`);
+    const lanScan = isEnvTruthy(process.env.FYXOR_ALLOW_LOCAL_SCAN) ? 'enabled' : 'loopback-only';
+    console.log(
+      `FyxOr NetMap v2.6.0 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
+    );
   });
 
   const redirectPortRaw = Number(process.env.FYXOR_HTTPS_REDIRECT_PORT);

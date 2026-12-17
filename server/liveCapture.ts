@@ -205,7 +205,7 @@ async function runLiveCaptureCapabilityProbe(): Promise<LiveCaptureCapability> {
       binary,
       canCapture: false,
       reason: needsCap
-        ? `tcpdump found (${binary}), but needs capture capability: sudo setcap cap_net_raw,cap_net_admin=eip ${binary}`
+        ? `tcpdump found (${binary}), but lacks capture capability. Run: sudo setcap cap_net_raw,cap_net_admin=eip ${binary} (and if using systemd, add AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN to fyxor-netmap.service).`
         : raw || 'Live capture unavailable on this host.',
       interfaces,
     };
