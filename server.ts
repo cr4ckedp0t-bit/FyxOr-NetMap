@@ -2547,6 +2547,7 @@ async function createServer() {
   const BUNDLE_CANDIDATES = [
     'dist',
     'desktop',
+    'docs',
     'public',
     'server',
     'src',

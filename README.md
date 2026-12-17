@@ -11,6 +11,20 @@ FyxOr NetMap is built to stay slim, fast, and single-runtime: no Postgres, no In
 
 ---
 
+## Screenshots
+
+### Interactive 2D Topology Canvas
+![FyxOr NetMap 2D Topology Canvas](docs/screenshots/topology-2d.png)
+
+### 3D Network Walkthrough (Three.js)
+![FyxOr NetMap 3D Walkthrough](docs/screenshots/walkthrough-3d.png)
+
+| 30-Day Bandwidth, Latency & CPU/RAM History | SNMPv3 (USM) · LLDP · CDP Switch Discovery |
+| :---: | :---: |
+| ![30-Day Historical Metrics](docs/screenshots/monitor-history.png) | ![SNMPv3 Layer-2 Discovery](docs/screenshots/discover-snmpv3.png) |
+
+---
+
 ## Key Features
 
 - **Interactive 2D Topology Canvas**: Force-directed, hierarchical, radial, and subnet-grid layouts, shortest-path tracing, inline host/link inspection, VLAN & role filtering, and dual light/dark themes.

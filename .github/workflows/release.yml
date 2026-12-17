@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v2.5.0)'
+        required: true
+        default: 'v2.5.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Type-check & validate installer
+        run: |
+          npm run lint
+          bash -n install-linux.sh
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Package Linux release archive & checksums
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="release-staging/fyxor-netmap-${TAG}"
+          mkdir -p "$STAGE"
+          cp -r dist desktop public server src docs .github "$STAGE/"
+          cp index.html package.json tsconfig.json vite.config.ts server.ts \
+             install-linux.sh Dockerfile .dockerignore docker-compose.yml \
+             .env.example .gitignore README.md LICENSE CHANGELOG.md \
+             CONTRIBUTING.md SECURITY.md metadata.json "$STAGE/"
+          mkdir -p release-artifacts
+          tar -czf "release-artifacts/fyxor-netmap-${TAG}-linux.tar.gz" -C release-staging "fyxor-netmap-${TAG}"
+          (cd release-artifacts && sha256sum "fyxor-netmap-${TAG}-linux.tar.gz" > SHA256SUMS.txt)
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; print; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${{ steps.meta.outputs.tag }} of FyxOr NetMap." > release-notes.md
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: FyxOr NetMap ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          files: |
+            release-artifacts/fyxor-netmap-${{ steps.meta.outputs.tag }}-linux.tar.gz
+            release-artifacts/SHA256SUMS.txt
+          generate_release_notes: true
