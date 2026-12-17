@@ -2,6 +2,13 @@
 
 All notable changes to **FyxOr NetMap** are documented in this file.
 
+## [2.6.2] - 2026-12-17
+
+### Fixed
+- **Systemd Port & HTTPS Precedence**: Removed `EnvironmentFile=` from `fyxor-netmap.service` (systemd always lets `EnvironmentFile=` override `Environment=`, which caused `.env` files copied from `.env.example` to overwrite `PORT=34710` with `3000` and blank out `FYXOR_HTTPS_CERT`/`KEY`). The server now reads `.env` directly via `dotenv` (`quiet: true`, `override: false`), preserving `FYXOR_ADMIN_PASSWORD` while honoring installer `--https` and `--port` flags.
+- **Interactive Password Prompt**: `install-linux.sh --server` now always prompts interactively even when `.env` already has a password (allowing you to press Enter to keep it or type a new one to update it).
+- **Safer `.env.example`**: Commented out optional `PORT`, `HOST`, and `FYXOR_HTTPS_*` overrides so copying `.env.example` to `.env` does not interfere with installer flags.
+
 ## [2.6.1] - 2026-12-17
 
 ### Fixed

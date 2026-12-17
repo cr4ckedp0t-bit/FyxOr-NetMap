@@ -44,7 +44,7 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.basename(__dirname) === 'dist' ? path.resolve(__dirname, '..') : __dirname;
 
 // Load .env from the app root without overriding explicit process/systemd environment variables
-dotenv.config({ path: path.join(ROOT_DIR, '.env') });
+dotenv.config({ path: path.join(ROOT_DIR, '.env'), quiet: true });
 
 const PORT = Number(process.env.PORT) || 3000;
 const BIND_HOST = process.env.HOST?.trim() || '0.0.0.0';
@@ -2477,7 +2477,7 @@ async function createServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.6.1',
+      version: '2.6.2',
       edition: COMMUNITY_EDITION_LIMITS.edition,
       limits: COMMUNITY_EDITION_LIMITS,
       pollerMode: discoveryPoller.mode,
@@ -3956,7 +3956,7 @@ export class ErrorOverlay extends BaseHTMLElement {}
     const proto = tlsEnabled ? 'https' : 'http';
     const lanScan = isEnvTruthy(process.env.FYXOR_ALLOW_LOCAL_SCAN) ? 'enabled' : 'loopback-only';
     console.log(
-      `FyxOr NetMap v2.6.1 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
+      `FyxOr NetMap v2.6.2 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
     );
   });
 

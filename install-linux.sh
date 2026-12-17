@@ -377,12 +377,18 @@ if [ "${SERVER_MODE}" -eq 1 ]; then
   NEW_PW=""
   if [ -n "${CLI_ADMIN_PASSWORD}" ]; then
     NEW_PW="${CLI_ADMIN_PASSWORD}"
-  elif [ -z "${EXISTING_PW}" ] && [ -t 0 ]; then
+  elif [ -t 0 ]; then
     echo ""
     echo "==> Remote Access Password Setup"
-    echo "    Set an admin password to require login from LAN browsers (recommended when binding 0.0.0.0)."
-    read -r -s -p "    Enter admin password (leave blank to skip): " PW_ONE
-    echo ""
+    if [ -n "${EXISTING_PW}" ]; then
+      echo "    An admin password is already set in ${ENV_FILE}."
+      read -r -s -p "    Press Enter to keep it, or enter a new admin password: " PW_ONE
+      echo ""
+    else
+      echo "    Set an admin password to require login from LAN browsers (recommended when binding 0.0.0.0)."
+      read -r -s -p "    Enter admin password (leave blank to skip): " PW_ONE
+      echo ""
+    fi
     if [ -n "${PW_ONE}" ]; then
       read -r -s -p "    Confirm admin password: " PW_TWO
       echo ""
@@ -391,7 +397,11 @@ if [ "${SERVER_MODE}" -eq 1 ]; then
         exit 1
       fi
       NEW_PW="${PW_ONE}"
+    elif [ -n "${EXISTING_PW}" ]; then
+      echo "    Keeping existing admin password in ${ENV_FILE}."
     fi
+  elif [ -n "${EXISTING_PW}" ]; then
+    echo "==> Non-interactive shell: keeping existing FYXOR_ADMIN_PASSWORD in ${ENV_FILE}."
   fi
 
   if [ -n "${NEW_PW}" ]; then
@@ -418,6 +428,11 @@ Environment=FYXOR_HTTPS_KEY=${KEY_FILE}"
   fi
 
   echo "==> Installing headless systemd service (fyxor-netmap.service)..."
+  # Note: Do NOT use systemd EnvironmentFile= here because systemd always lets
+  # EnvironmentFile= override Environment= (which would let a .env copied from
+  # .env.example clobber PORT=34710 or blank out FYXOR_HTTPS_CERT/KEY).
+  # Instead, dist/server.mjs loads ${APP_DIR}/.env via dotenv with override=false,
+  # so FYXOR_ADMIN_PASSWORD and custom vars are read without overriding systemd flags.
   sudo tee /etc/systemd/system/fyxor-netmap.service >/dev/null <<SVCEOF
 [Unit]
 Description=FyxOr NetMap Network Mapper
@@ -428,7 +443,6 @@ Wants=network-online.target
 Type=simple
 User=${RUN_USER}
 WorkingDirectory=${APP_DIR}
-EnvironmentFile=-${ENV_FILE}
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=${PORT}
@@ -477,7 +491,7 @@ SVCEOF
     exit 1
   fi
 
-  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.1")
+  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.2")
   LIVE_AUTH=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(d.authRequired?'ENABLED':'DISABLED');" 2>/dev/null || echo "UNKNOWN")
   TCPDUMP_STATUS="not installed (run: sudo apt-get install -y tcpdump)"
   if command -v tcpdump >/dev/null 2>&1; then
@@ -495,7 +509,7 @@ SVCEOF
   fi
 else
   echo ""
-  echo "FyxOr NetMap v2.6.1 installed successfully!"
+  echo "FyxOr NetMap v2.6.2 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then
