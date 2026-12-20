@@ -56,6 +56,14 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
   const mapIdRef = useRef<string>(activeMap.id);
   const activeMapRef = useRef<TopologyMap>(activeMap);
   activeMapRef.current = activeMap;
+  const hostnameByIpRef = useRef<Map<string, string>>(new Map());
+  hostnameByIpRef.current = (() => {
+    const m = new Map<string, string>();
+    for (const n of activeMap.nodes) {
+      if (n.ip) m.set(n.ip, n.hostname);
+    }
+    return m;
+  })();
   const initializedRef = useRef<boolean>(false);
   const userToggledRef = useRef<boolean>(false);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -270,19 +278,32 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
         }
       });
 
+      const decodeLivePacket = (raw: SerializedLivePacketPayload): CapturedPacket => {
+        const lookup = hostnameByIpRef.current;
+        return {
+          ...raw,
+          sourceHost: lookup.get(raw.sourceIp) ?? raw.sourceHost,
+          destinationHost: lookup.get(raw.destinationIp) ?? raw.destinationHost,
+          rawBytes: hexToBytes(raw.rawBytesHex || ''),
+        };
+      };
+
+      es.addEventListener('packets', (evt) => {
+        try {
+          const rawBatch = JSON.parse((evt as MessageEvent).data) as SerializedLivePacketPayload[];
+          if (Array.isArray(rawBatch) && rawBatch.length > 0) {
+            pushPackets(rawBatch.map(decodeLivePacket));
+          }
+        } catch {
+          // ignore malformed batch
+        }
+      });
+
+      // Keep single-packet listener for backward compatibility with older servers
       es.addEventListener('packet', (evt) => {
         try {
           const raw = JSON.parse((evt as MessageEvent).data) as SerializedLivePacketPayload;
-          const nodes = activeMapRef.current.nodes;
-          const srcNode = nodes.find((n) => n.ip === raw.sourceIp);
-          const dstNode = nodes.find((n) => n.ip === raw.destinationIp);
-          const pkt: CapturedPacket = {
-            ...raw,
-            sourceHost: srcNode?.hostname ?? raw.sourceHost,
-            destinationHost: dstNode?.hostname ?? raw.destinationHost,
-            rawBytes: hexToBytes(raw.rawBytesHex || ''),
-          };
-          pushPackets([pkt]);
+          pushPackets([decodeLivePacket(raw)]);
         } catch {
           // ignore malformed frame
         }

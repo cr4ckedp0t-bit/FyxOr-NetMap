@@ -20,12 +20,26 @@ tls
 *.key
 *.crt
 *.cer
+*.der
 *.p12
 *.pfx
+*.kdbx
+*.jks
+*.keystore
+*.ppk
+*.ovpn
+*.secret
+*.bak
+.npmrc
+.pypirc
+id_rsa*
+id_ed25519*
 
 # Runtime data & archives
 workspace-store.json*
 metrics-history.json*
+*.db
+*.sqlite*
 *.zip
 *.tar.gz
 *.log

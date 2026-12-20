@@ -279,6 +279,12 @@ export function PacketSnifferView({
     });
   }, [displayFilter, followedStreamKey, packets]);
 
+  const MAX_VISIBLE_ROWS = 200;
+  const visiblePackets = useMemo(() => {
+    if (filteredPackets.length <= MAX_VISIBLE_ROWS) return filteredPackets;
+    return filteredPackets.slice(filteredPackets.length - MAX_VISIBLE_ROWS);
+  }, [filteredPackets]);
+
   const selectedPacket = useMemo(() => {
     if (filteredPackets.length === 0) return null;
     if (selectedPacketId !== null) {
@@ -991,7 +997,14 @@ export function PacketSnifferView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-neutral-900 font-mono">
-                {filteredPackets.map((pkt) => {
+                {filteredPackets.length > MAX_VISIBLE_ROWS && (
+                  <tr className="bg-slate-50/80 dark:bg-neutral-900/50 text-[10px] text-slate-500 dark:text-zinc-400">
+                    <td colSpan={7} className="py-1 px-2.5 text-center font-sans">
+                      Showing latest {MAX_VISIBLE_ROWS} of {filteredPackets.length} matching packets (all {filteredPackets.length} included in stats &amp; export).
+                    </td>
+                  </tr>
+                )}
+                {visiblePackets.map((pkt) => {
                   const isSelected = selectedPacket?.id === pkt.id;
                   return (
                     <tr

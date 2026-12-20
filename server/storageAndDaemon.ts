@@ -283,7 +283,7 @@ function stripDangerousKeys<T>(input: T, depth = 0): T {
   return out as T;
 }
 
-function sanitizeAlertChannels(raw: unknown): AlertChannel[] {
+function sanitizeAlertChannels(raw: unknown, isCloudRuntime = false): AlertChannel[] {
   if (!Array.isArray(raw)) return [];
   const validTypes = new Set<AlertChannelType>(['discord', 'slack', 'ntfy', 'webhook']);
   const out: AlertChannel[] = [];
@@ -302,10 +302,11 @@ function sanitizeAlertChannels(raw: unknown): AlertChannel[] {
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+      if (isCloudRuntime && parsed.protocol !== 'https:') continue;
       if (parsed.username || parsed.password) continue;
       const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
-      if (!host || isBlockedWebhookHostname(host, false)) continue;
-      if (net.isIP(host) && isBlockedWebhookIp(host, false)) continue;
+      if (!host || isBlockedWebhookHostname(host, isCloudRuntime)) continue;
+      if (net.isIP(host) && isBlockedWebhookIp(host, isCloudRuntime)) continue;
     } catch {
       continue;
     }
@@ -359,16 +360,93 @@ function sanitizeMaps(raw: unknown): StoredTopologyMap[] {
     const clean = stripDangerousKeys(item as Record<string, unknown>);
     const id = typeof clean.id === 'string' && clean.id.trim() ? clean.id.trim().slice(0, 80) : `map-${out.length}`;
     if (isDangerousKey(id)) continue;
-    const nodes = Array.isArray(clean.nodes)
-      ? (clean.nodes.slice(0, COMMUNITY_EDITION_LIMITS.maxNodesPerMap) as StoredNode[])
-      : [];
-    const allowedNodeIds = new Set(nodes.map((n) => n?.id).filter((nid): nid is string => typeof nid === 'string'));
+    const validNodeStatuses = new Set<StoredNode['status']>(['up', 'degraded', 'down', 'unknown']);
+    const rawNodes = Array.isArray(clean.nodes) ? clean.nodes.slice(0, COMMUNITY_EDITION_LIMITS.maxNodesPerMap) : [];
+    const nodes: StoredNode[] = [];
+    for (let idx = 0; idx < rawNodes.length; idx += 1) {
+      const rn = rawNodes[idx];
+      if (!rn || typeof rn !== 'object' || Array.isArray(rn)) continue;
+      const nObj = rn as Record<string, unknown>;
+      const nodeId =
+        typeof nObj.id === 'string' && nObj.id.trim() && !isDangerousKey(nObj.id.trim())
+          ? nObj.id.trim().slice(0, 96)
+          : `node-${out.length}-${idx}`;
+      const ip = typeof nObj.ip === 'string' ? nObj.ip.trim().slice(0, 64) : '';
+      const hostname =
+        typeof nObj.hostname === 'string' && nObj.hostname.trim()
+          ? nObj.hostname.trim().slice(0, 128)
+          : ip || nodeId;
+      const rawStatus = typeof nObj.status === 'string' ? nObj.status : 'unknown';
+      const status: StoredNode['status'] = validNodeStatuses.has(rawStatus as StoredNode['status'])
+        ? (rawStatus as StoredNode['status'])
+        : 'unknown';
+      const rawServices = Array.isArray(nObj.services) ? nObj.services.slice(0, 64) : [];
+      const services: StoredNode['services'] = [];
+      for (const rs of rawServices) {
+        if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
+        const sObj = rs as Record<string, unknown>;
+        const port = Number(sObj.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+        services.push({
+          ...sObj,
+          port,
+          protocol: sObj.protocol === 'udp' ? 'udp' : 'tcp',
+          service: typeof sObj.service === 'string' ? sObj.service.slice(0, 48) : 'tcp',
+          state: sObj.state === 'closed' || sObj.state === 'filtered' ? sObj.state : 'open',
+          monitored: typeof sObj.monitored === 'boolean' ? sObj.monitored : undefined,
+          checkMode:
+            sObj.checkMode === 'http' || sObj.checkMode === 'https' || sObj.checkMode === 'tcp'
+              ? sObj.checkMode
+              : undefined,
+        });
+      }
+      const latencyHistory = Array.isArray(nObj.latencyHistory)
+        ? nObj.latencyHistory
+            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+            .slice(-24)
+        : undefined;
+      nodes.push({
+        ...nObj,
+        id: nodeId,
+        hostname,
+        ip,
+        status,
+        latencyMs:
+          typeof nObj.latencyMs === 'number' && Number.isFinite(nObj.latencyMs) && nObj.latencyMs >= 0
+            ? Math.round(nObj.latencyMs * 10) / 10
+            : nObj.latencyMs === null
+              ? null
+              : undefined,
+        latencyHistory,
+        monitorEnabled: typeof nObj.monitorEnabled === 'boolean' ? nObj.monitorEnabled : undefined,
+        degradedThresholdMs:
+          typeof nObj.degradedThresholdMs === 'number' &&
+          Number.isFinite(nObj.degradedThresholdMs) &&
+          nObj.degradedThresholdMs >= 5 &&
+          nObj.degradedThresholdMs <= 10000
+            ? Math.round(nObj.degradedThresholdMs)
+            : undefined,
+        uptimeChecks:
+          typeof nObj.uptimeChecks === 'number' && Number.isInteger(nObj.uptimeChecks) && nObj.uptimeChecks >= 0
+            ? nObj.uptimeChecks
+            : undefined,
+        uptimeSuccesses:
+          typeof nObj.uptimeSuccesses === 'number' &&
+          Number.isInteger(nObj.uptimeSuccesses) &&
+          nObj.uptimeSuccesses >= 0
+            ? nObj.uptimeSuccesses
+            : undefined,
+        services,
+      });
+    }
+    const allowedNodeIds = new Set(nodes.map((n) => n.id));
     const rawLinks = Array.isArray(clean.links) ? (clean.links as Array<Record<string, unknown>>) : [];
     const links = rawLinks
       .filter((l) => {
-        const src = typeof l?.source === 'string' ? l.source : '';
-        const tgt = typeof l?.target === 'string' ? l.target : '';
-        return !src || !tgt || (allowedNodeIds.has(src) && allowedNodeIds.has(tgt));
+        if (!l || typeof l !== 'object' || Array.isArray(l)) return false;
+        const src = typeof l.source === 'string' ? l.source : '';
+        const tgt = typeof l.target === 'string' ? l.target : '';
+        return Boolean(src && tgt && allowedNodeIds.has(src) && allowedNodeIds.has(tgt));
       })
       .slice(0, COMMUNITY_EDITION_LIMITS.maxLinksPerMap);
     out.push({
@@ -643,7 +721,7 @@ export async function dispatchAlertWebhook(
       'utf8'
     );
     headers['Content-Type'] = 'text/plain; charset=utf-8';
-    headers['Title'] = title.replace(/[\r\n]/g, ' ');
+    headers['Title'] = title.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
     headers['Priority'] = event.severity === 'critical' ? 'urgent' : event.severity === 'warning' ? 'high' : 'default';
     headers['Tags'] = event.severity === 'critical' ? 'rotating_light' : event.severity === 'resolved' ? 'white_check_mark' : 'warning';
   } else {
@@ -771,7 +849,7 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
         maps: sanitizeMaps(parsed.maps),
         backgroundMonitor: sanitizeBackgroundConfig(parsed.backgroundMonitor),
         snmpTelemetry: sanitizeSnmpTelemetryConfig(parsed.snmpTelemetry),
-        alertChannels: sanitizeAlertChannels(parsed.alertChannels),
+        alertChannels: sanitizeAlertChannels(parsed.alertChannels, this.deps.isCloudRuntime()),
         daemonEvents: sanitizeEvents(parsed.daemonEvents),
       };
     } catch {
@@ -904,7 +982,7 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
       );
     }
     if (payload.alertChannels !== undefined) {
-      this.state.alertChannels = sanitizeAlertChannels(payload.alertChannels);
+      this.state.alertChannels = sanitizeAlertChannels(payload.alertChannels, this.deps.isCloudRuntime());
     }
     this.state.updatedAt = new Date().toISOString();
     await this.persist();
@@ -1010,9 +1088,11 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
         const ports = services.length > 0 ? services.map((s) => Number(s.port)).filter((p) => p >= 1 && p <= 65535) : [22, 53, 80, 443, 8080];
         const httpPorts = services.filter((s) => s.checkMode === 'http').map((s) => Number(s.port));
         const httpsPorts = services.filter((s) => s.checkMode === 'https').map((s) => Number(s.port));
+        const safeIp = typeof n.ip === 'string' ? n.ip.trim() : '';
+        const safeHost = typeof n.hostname === 'string' ? n.hostname.trim() : '';
         return {
           id: n.id,
-          host: (n.ip || n.hostname || '').trim(),
+          host: safeIp || safeHost,
           ports,
           httpPorts,
           httpsPorts,
@@ -1037,7 +1117,14 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
         node.status = nextStatus;
         node.latencyMs = res.reachable ? res.latencyMs : null;
         if (res.latencyMs !== null) {
-          node.latencyHistory = [...(node.latencyHistory ?? []), res.latencyMs].slice(-24);
+          if (!Array.isArray(node.latencyHistory)) {
+            node.latencyHistory = [res.latencyMs];
+          } else {
+            node.latencyHistory.push(res.latencyMs);
+            if (node.latencyHistory.length > 24) {
+              node.latencyHistory.splice(0, node.latencyHistory.length - 24);
+            }
+          }
         }
         node.uptimeChecks = (node.uptimeChecks ?? 0) + 1;
         node.uptimeSuccesses = (node.uptimeSuccesses ?? 0) + (res.reachable ? 1 : 0);
@@ -1170,15 +1257,19 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
       if (now - lastSent < 120_000) continue; // 2-minute anti-flap cooldown per node/state
       this.alertCooldowns.set(cooldownKey, now);
 
-      for (const ch of activeChannels) {
-        if (ch.minSeverity === 'critical' && evt.severity === 'warning') continue;
-        const result = await dispatchAlertWebhook(ch, evt, {
-          isCloudRuntime: this.deps.isCloudRuntime(),
-          mapName,
-        });
-        ch.lastSentAt = new Date().toISOString();
-        ch.lastStatus = result.detail;
-      }
+      const eligibleChannels = activeChannels.filter(
+        (ch) => !(ch.minSeverity === 'critical' && evt.severity === 'warning')
+      );
+      await Promise.allSettled(
+        eligibleChannels.map(async (ch) => {
+          const result = await dispatchAlertWebhook(ch, evt, {
+            isCloudRuntime: this.deps.isCloudRuntime(),
+            mapName,
+          });
+          ch.lastSentAt = new Date().toISOString();
+          ch.lastStatus = result.detail;
+        })
+      );
     }
   }
 }

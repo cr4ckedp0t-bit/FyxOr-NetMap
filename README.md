@@ -2,7 +2,7 @@
 
 **Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 Layer-2 discovery tool, 24/7 host monitor, 30-day metrics historian, and live NIC packet analyzer.**
 
-![Version](https://img.shields.io/badge/version-2.6.1-06b6d4?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.6.3-06b6d4?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)
 ![Node](https://img.shields.io/badge/node-%3E%3D18.19%20(runtime)%20%7C%20%3E%3D20.12%20(build)-339933?style=flat-square)
 ![TypeScript](https://img.shields.io/badge/TypeScript-React%20%2B%20Express%20%2B%20Three.js-3178c6?style=flat-square)

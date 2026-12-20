@@ -469,8 +469,9 @@ function readLength(buf: Buffer, offset: number): { length: number; nextOffset: 
   if (numBytes === 0 || numBytes > 4 || offset + 1 + numBytes > buf.length) return null;
   let length = 0;
   for (let i = 0; i < numBytes; i++) {
-    length = (length << 8) | buf[offset + 1 + i];
+    length = length * 256 + buf[offset + 1 + i];
   }
+  if (!Number.isSafeInteger(length) || length < 0) return null;
   return { length, nextOffset: offset + 1 + numBytes };
 }
 
@@ -478,12 +479,12 @@ function readTlv(
   buf: Buffer,
   offset: number
 ): { tag: number; payload: Buffer; payloadStart: number; nextOffset: number } | null {
-  if (offset >= buf.length) return null;
+  if (offset < 0 || offset >= buf.length) return null;
   const tag = buf[offset];
   const lenInfo = readLength(buf, offset + 1);
   if (!lenInfo) return null;
   const end = lenInfo.nextOffset + lenInfo.length;
-  if (end > buf.length) return null;
+  if (end < lenInfo.nextOffset || end > buf.length) return null;
   return {
     tag,
     payload: buf.subarray(lenInfo.nextOffset, end),
@@ -587,7 +588,7 @@ function decodePduBody(pduTag: number, payload: Buffer): {
   let cursor = 0;
   while (cursor < vbListTlv.payload.length && varbinds.length < 256) {
     const vb = readTlv(vbListTlv.payload, cursor);
-    if (!vb || vb.tag !== TAG_SEQUENCE) break;
+    if (!vb || vb.tag !== TAG_SEQUENCE || vb.nextOffset <= cursor) break;
     cursor = vb.nextOffset;
     const oidTlv = readTlv(vb.payload, 0);
     if (!oidTlv || oidTlv.tag !== TAG_OID) continue;
@@ -689,7 +690,7 @@ function decodeSnmpResponse(
         secParamsTlv.payloadStart +
         usmSeq.payloadStart +
         authParamsTlv.payloadStart;
-      if (authAbsOffset + macLen > buf.length) return null;
+      if (authAbsOffset < 0 || authAbsOffset + macLen > buf.length) return null;
       const copy = Buffer.from(buf);
       copy.fill(0, authAbsOffset, authAbsOffset + macLen);
       const expectedMac = computeUsmHmac(
@@ -739,8 +740,8 @@ function decodeSnmpResponse(
     const decoded = decodePduBody(pduTlv.tag, pduTlv.payload);
     if (!decoded) return null;
 
-    // Enforce authentication on non-report responses if auth is required
-    if (expectAuth && decoded.pduType !== PDU_REPORT && !hasAuthFlag) {
+    // Enforce authentication and verified HMAC key on non-report responses if auth is required
+    if (expectAuth && decoded.pduType !== PDU_REPORT && (!hasAuthFlag || !v3Session?.keys?.authKey)) {
       return null;
     }
     if (

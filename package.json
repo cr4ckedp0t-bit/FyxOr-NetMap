@@ -1,6 +1,6 @@
 {
   "name": "fyxor-netmap",
-  "version": "2.6.2",
+  "version": "2.6.3",
   "description": "Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 L2 discovery, 24/7 host monitor, 30-day metrics history, and live NIC packet capture.",
   "license": "MIT",
   "private": true,

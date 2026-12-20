@@ -119,36 +119,40 @@ function TimeSeriesChartCard({
     return padT + plotH - (clamped / Math.max(0.0001, yMax)) * plotH;
   };
 
-  const buildPath = (key: ChartSeriesConfig['key']) => {
-    let d = '';
-    let inSegment = false;
-    for (let i = 0; i < points.length; i++) {
-      const val = points[i][key];
-      if (val === null || val === undefined) {
-        inSegment = false;
-        continue;
-      }
-      const x = xForIndex(i).toFixed(1);
-      const y = yForVal(val).toFixed(1);
-      d += inSegment ? ` L ${x} ${y}` : ` M ${x} ${y}`;
-      inSegment = true;
-    }
-    return d.trim();
-  };
-
-  const buildAreaPath = (key: ChartSeriesConfig['key']) => {
-    const valid: Array<{ x: number; y: number }> = [];
-    for (let i = 0; i < points.length; i++) {
-      const val = points[i][key];
-      if (val !== null && val !== undefined) {
-        valid.push({ x: xForIndex(i), y: yForVal(val) });
-      }
-    }
-    if (valid.length < 2) return '';
+  const seriesPaths = useMemo(() => {
+    const xAt = (i: number) => {
+      if (points.length <= 1) return padL + plotW / 2;
+      return padL + (i / (points.length - 1)) * plotW;
+    };
+    const yAt = (val: number) => {
+      const clamped = Math.max(0, Math.min(yMax, val));
+      return padT + plotH - (clamped / Math.max(0.0001, yMax)) * plotH;
+    };
     const baseY = (padT + plotH).toFixed(1);
-    const line = valid.map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ');
-    return `${line} L ${valid[valid.length - 1].x.toFixed(1)} ${baseY} L ${valid[0].x.toFixed(1)} ${baseY} Z`;
-  };
+
+    return series.map((s) => {
+      let line = '';
+      let inSegment = false;
+      const valid: Array<{ x: number; y: number }> = [];
+      for (let i = 0; i < points.length; i++) {
+        const val = points[i][s.key];
+        if (val === null || val === undefined) {
+          inSegment = false;
+          continue;
+        }
+        const x = xAt(i);
+        const y = yAt(val);
+        line += inSegment ? ` L ${x.toFixed(1)} ${y.toFixed(1)}` : ` M ${x.toFixed(1)} ${y.toFixed(1)}`;
+        inSegment = true;
+        valid.push({ x, y });
+      }
+      const area =
+        valid.length >= 2
+          ? `${valid.map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ')} L ${valid[valid.length - 1].x.toFixed(1)} ${baseY} L ${valid[0].x.toFixed(1)} ${baseY} Z`
+          : '';
+      return { series: s, line: line.trim(), area };
+    });
+  }, [points, series, yMax, plotW, plotH]);
 
   const hoveredPoint = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length ? points[hoverIdx] : null;
   const gridTicks = [0, 0.5, 1];
@@ -258,20 +262,18 @@ function TimeSeriesChartCard({
             })}
 
             {/* Area fills */}
-            {series.map((s) => {
-              const area = buildAreaPath(s.key);
+            {seriesPaths.map(({ series: s, area }) => {
               if (!area) return null;
               return <path key={`${s.key}-area`} d={area} fill={s.fill} />;
             })}
 
             {/* Lines */}
-            {series.map((s) => {
-              const path = buildPath(s.key);
-              if (!path) return null;
+            {seriesPaths.map(({ series: s, line }) => {
+              if (!line) return null;
               return (
                 <path
                   key={`${s.key}-line`}
-                  d={path}
+                  d={line}
                   fill="none"
                   stroke={s.stroke}
                   strokeWidth={1.75}

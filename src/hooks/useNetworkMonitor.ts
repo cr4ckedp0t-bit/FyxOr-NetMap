@@ -14,7 +14,7 @@ import type {
   ServicePort,
   TopologyMap,
 } from '../types/network';
-import { LOCAL_AGENT_URL } from '../utils/lanAgentScript';
+import { LOCAL_AGENT_URL } from '../utils/lanAgentConstants';
 
 const MONITOR_CONFIG_KEY = 'fyxor_netmap_monitor_config_v1';
 const MONITOR_EVENTS_KEY = 'fyxor_netmap_monitor_events_v1';

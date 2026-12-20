@@ -379,6 +379,26 @@ export function buildTopologyWorld(
   }
 
   // Overhead curved fiber/ethernet/tunnel conduits connecting linked nodes
+  const linkMatCache = new Map<LinkType, THREE.MeshStandardMaterial>();
+  const getLinkMat = (type: LinkType): THREE.MeshStandardMaterial => {
+    const existing = linkMatCache.get(type);
+    if (existing) return existing;
+    const hex = LINK_HEX[type] || '#38bdf8';
+    const mat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: hex,
+        emissive: hex,
+        emissiveIntensity: type === 'wireless' ? 0.45 : 0.72,
+        roughness: 0.3,
+        metalness: 0.2,
+        transparent: type === 'wireless',
+        opacity: type === 'wireless' ? 0.6 : 0.92,
+      })
+    );
+    linkMatCache.set(type, mat);
+    return mat;
+  };
+
   const packetRoutes: LinkPulseRoute[] = [];
   for (let i = 0; i < map.links.length; i++) {
     const link = map.links[i];
@@ -398,18 +418,7 @@ export function buildTopologyWorld(
     const curve = new THREE.CatmullRomCurve3([start, mid, end]);
     const hex = LINK_HEX[link.type] || '#38bdf8';
     const tubeGeo = trackGeo(new THREE.TubeGeometry(curve, 24, link.type === 'fiber' ? 0.048 : 0.036, 8, false));
-    const tubeMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: hex,
-        emissive: hex,
-        emissiveIntensity: link.type === 'wireless' ? 0.45 : 0.72,
-        roughness: 0.3,
-        metalness: 0.2,
-        transparent: link.type === 'wireless',
-        opacity: link.type === 'wireless' ? 0.6 : 0.92,
-      })
-    );
-    const conduit = new THREE.Mesh(tubeGeo, tubeMat);
+    const conduit = new THREE.Mesh(tubeGeo, getLinkMat(link.type));
     root.add(conduit);
 
     packetRoutes.push({

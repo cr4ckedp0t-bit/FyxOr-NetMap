@@ -21,11 +21,21 @@ import { HostInspector } from './components/HostInspector';
 const Walkthrough3DView = lazy(() =>
   import('./components/Walkthrough3DView').then((mod) => ({ default: mod.Walkthrough3DView }))
 );
-import { MonitorView } from './components/MonitorView';
-import { PacketSnifferView } from './components/PacketSnifferView';
-import { DiscoveryView } from './components/DiscoveryView';
-import { InventoryView } from './components/InventoryView';
-import { ImportView } from './components/ImportView';
+const MonitorView = lazy(() =>
+  import('./components/MonitorView').then((mod) => ({ default: mod.MonitorView }))
+);
+const PacketSnifferView = lazy(() =>
+  import('./components/PacketSnifferView').then((mod) => ({ default: mod.PacketSnifferView }))
+);
+const DiscoveryView = lazy(() =>
+  import('./components/DiscoveryView').then((mod) => ({ default: mod.DiscoveryView }))
+);
+const InventoryView = lazy(() =>
+  import('./components/InventoryView').then((mod) => ({ default: mod.InventoryView }))
+);
+const ImportView = lazy(() =>
+  import('./components/ImportView').then((mod) => ({ default: mod.ImportView }))
+);
 import { AddHostModal, ExportModal } from './components/Modals';
 import { OfflineBanner } from './components/PWAInstallButton';
 
@@ -91,8 +101,12 @@ function loadInitialMaps(): TopologyMap[] {
 }
 
 export default function App() {
-  const [maps, setMaps] = useState<TopologyMap[]>(loadInitialMaps);
-  const [activeMapId, setActiveMapId] = useState<string>(() => loadInitialMaps()[0].id);
+  const initialMapsRef = useRef<TopologyMap[] | null>(null);
+  if (initialMapsRef.current === null) {
+    initialMapsRef.current = loadInitialMaps();
+  }
+  const [maps, setMaps] = useState<TopologyMap[]>(() => initialMapsRef.current ?? PRESET_TOPOLOGIES);
+  const [activeMapId, setActiveMapId] = useState<string>(() => (initialMapsRef.current ?? PRESET_TOPOLOGIES)[0].id);
   const [activeView, setActiveView] = useState<WorkspaceView>('topology');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
@@ -142,13 +156,32 @@ export default function App() {
     localStorage.setItem(THEME_KEY, isDark ? 'dark' : 'light');
   }, [isDark]);
 
+  const mapsRef = useRef<TopologyMap[]>(maps);
+  mapsRef.current = maps;
+
+  // Debounce localStorage persistence so high-frequency node drags never stall the main thread
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(maps));
-    } catch {
-      // ignore storage quota failures
-    }
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(maps));
+      } catch {
+        // ignore storage quota failures
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
   }, [maps]);
+
+  useEffect(() => {
+    const flushLocalStorage = () => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(mapsRef.current));
+      } catch {
+        // ignore storage quota failures
+      }
+    };
+    window.addEventListener('beforeunload', flushLocalStorage);
+    return () => window.removeEventListener('beforeunload', flushLocalStorage);
+  }, []);
 
   useEffect(() => {
     return onUnauthorized(() => {
@@ -374,7 +407,7 @@ export default function App() {
       merged.push(evt);
     }
     return merged
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .sort((a, b) => (b.timestamp > a.timestamp ? 1 : b.timestamp < a.timestamp ? -1 : 0))
       .slice(0, 200);
   }, [daemonEvents, monitor.events]);
 
@@ -400,12 +433,24 @@ export default function App() {
     );
   };
 
-  const handleMoveNode = (nodeId: string, x: number, y: number) => {
-    updateActiveMap((m) => ({
-      ...m,
-      nodes: m.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n)),
-    }));
-  };
+  const activeMapIdRef = useRef(activeMap.id);
+  activeMapIdRef.current = activeMap.id;
+
+  const handleMoveNode = useCallback((nodeId: string, x: number, y: number) => {
+    const targetMapId = activeMapIdRef.current;
+    const nowIso = new Date().toISOString();
+    setMaps((prev) =>
+      prev.map((m) =>
+        m.id === targetMapId
+          ? {
+              ...m,
+              updatedAt: nowIso,
+              nodes: m.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n)),
+            }
+          : m
+      )
+    );
+  }, []);
 
   const handleUpdateNode = (updated: NetworkNode) => {
     updateActiveMap((m) => ({
@@ -803,101 +848,141 @@ export default function App() {
         )}
 
         {activeView === 'monitor' && (
-          <MonitorView
-            map={activeMap}
-            maps={maps}
-            config={monitor.config}
-            events={combinedMonitorEvents}
-            checking={monitor.checking}
-            checkingNodeIds={monitor.checkingNodeIds}
-            lastSweepAt={monitor.lastSweepAt}
-            lastSweepDurationMs={monitor.lastSweepDurationMs}
-            probeCapability={monitor.probeCapability}
-            sweepNotice={monitor.sweepNotice}
-            backgroundMonitor={backgroundMonitor}
-            snmpTelemetry={snmpTelemetry}
-            alertChannels={alertChannels}
-            daemonStatus={daemonStatus}
-            cloudRuntime={cloudRuntime}
-            serverSyncedAt={serverSyncedAt}
-            onUpdateConfig={monitor.setConfig}
-            onRunSweep={() => void monitor.runMonitorSweep()}
-            onCheckSingleNode={(id) => void monitor.checkSingleNode(id)}
-            onUpdateNode={handleUpdateNode}
-            onClearEvents={handleClearAllMonitorEvents}
-            onInspectNode={(id) => {
-              setSelectedNodeId(id);
-              setSelectedLinkId(null);
-              setActiveView('topology');
-            }}
-            onJumpToDiscover={() => setActiveView('discover')}
-            onSaveDaemonAndAlerts={handleSaveDaemonAndAlerts}
-            onTriggerDaemonSweep={handleTriggerDaemonSweep}
-            onTestAlertChannel={handleTestAlertChannel}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-black text-xs text-slate-500 dark:text-zinc-400">
+                Loading monitor console...
+              </div>
+            }
+          >
+            <MonitorView
+              map={activeMap}
+              maps={maps}
+              config={monitor.config}
+              events={combinedMonitorEvents}
+              checking={monitor.checking}
+              checkingNodeIds={monitor.checkingNodeIds}
+              lastSweepAt={monitor.lastSweepAt}
+              lastSweepDurationMs={monitor.lastSweepDurationMs}
+              probeCapability={monitor.probeCapability}
+              sweepNotice={monitor.sweepNotice}
+              backgroundMonitor={backgroundMonitor}
+              snmpTelemetry={snmpTelemetry}
+              alertChannels={alertChannels}
+              daemonStatus={daemonStatus}
+              cloudRuntime={cloudRuntime}
+              serverSyncedAt={serverSyncedAt}
+              onUpdateConfig={monitor.setConfig}
+              onRunSweep={() => void monitor.runMonitorSweep()}
+              onCheckSingleNode={(id) => void monitor.checkSingleNode(id)}
+              onUpdateNode={handleUpdateNode}
+              onClearEvents={handleClearAllMonitorEvents}
+              onInspectNode={(id) => {
+                setSelectedNodeId(id);
+                setSelectedLinkId(null);
+                setActiveView('topology');
+              }}
+              onJumpToDiscover={() => setActiveView('discover')}
+              onSaveDaemonAndAlerts={handleSaveDaemonAndAlerts}
+              onTriggerDaemonSweep={handleTriggerDaemonSweep}
+              onTestAlertChannel={handleTestAlertChannel}
+            />
+          </Suspense>
         )}
 
         {activeView === 'packets' && (
-          <PacketSnifferView
-            map={activeMap}
-            packets={packetSniffer.packets}
-            timeline={packetSniffer.timeline}
-            capturing={packetSniffer.capturing}
-            captureSource={packetSniffer.captureSource}
-            liveCapability={packetSniffer.liveCapability}
-            liveInterface={packetSniffer.liveInterface}
-            livePreset={packetSniffer.livePreset}
-            liveHostFilter={packetSniffer.liveHostFilter}
-            livePortFilter={packetSniffer.livePortFilter}
-            liveStatusMessage={packetSniffer.liveStatusMessage}
-            profile={packetSniffer.profile}
-            speedMultiplier={packetSniffer.speedMultiplier}
-            interfaceId={packetSniffer.interfaceId}
-            interfaces={packetSniffer.interfaces}
-            onChangeCaptureSource={packetSniffer.setCaptureSource}
-            onChangeLiveInterface={packetSniffer.setLiveInterface}
-            onChangeLivePreset={packetSniffer.setLivePreset}
-            onChangeLiveHostFilter={packetSniffer.setLiveHostFilter}
-            onChangeLivePortFilter={packetSniffer.setLivePortFilter}
-            onRefreshLiveCapability={() => void packetSniffer.refreshLiveCapability()}
-            onChangeProfile={packetSniffer.setProfile}
-            onChangeSpeed={packetSniffer.setSpeedMultiplier}
-            onChangeInterface={packetSniffer.setInterfaceId}
-            onToggleCapturing={packetSniffer.toggleCapturing}
-            onCaptureBurst={packetSniffer.captureBurst}
-            onClearBuffer={packetSniffer.clearBuffer}
-            onInspectNode={(id) => {
-              setSelectedNodeId(id);
-              setSelectedLinkId(null);
-              setActiveView('topology');
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-black text-xs text-slate-500 dark:text-zinc-400">
+                Loading packet analyzer...
+              </div>
+            }
+          >
+            <PacketSnifferView
+              map={activeMap}
+              packets={packetSniffer.packets}
+              timeline={packetSniffer.timeline}
+              capturing={packetSniffer.capturing}
+              captureSource={packetSniffer.captureSource}
+              liveCapability={packetSniffer.liveCapability}
+              liveInterface={packetSniffer.liveInterface}
+              livePreset={packetSniffer.livePreset}
+              liveHostFilter={packetSniffer.liveHostFilter}
+              livePortFilter={packetSniffer.livePortFilter}
+              liveStatusMessage={packetSniffer.liveStatusMessage}
+              profile={packetSniffer.profile}
+              speedMultiplier={packetSniffer.speedMultiplier}
+              interfaceId={packetSniffer.interfaceId}
+              interfaces={packetSniffer.interfaces}
+              onChangeCaptureSource={packetSniffer.setCaptureSource}
+              onChangeLiveInterface={packetSniffer.setLiveInterface}
+              onChangeLivePreset={packetSniffer.setLivePreset}
+              onChangeLiveHostFilter={packetSniffer.setLiveHostFilter}
+              onChangeLivePortFilter={packetSniffer.setLivePortFilter}
+              onRefreshLiveCapability={() => void packetSniffer.refreshLiveCapability()}
+              onChangeProfile={packetSniffer.setProfile}
+              onChangeSpeed={packetSniffer.setSpeedMultiplier}
+              onChangeInterface={packetSniffer.setInterfaceId}
+              onToggleCapturing={packetSniffer.toggleCapturing}
+              onCaptureBurst={packetSniffer.captureBurst}
+              onClearBuffer={packetSniffer.clearBuffer}
+              onInspectNode={(id) => {
+                setSelectedNodeId(id);
+                setSelectedLinkId(null);
+                setActiveView('topology');
+              }}
+            />
+          </Suspense>
         )}
 
         {activeView === 'inventory' && (
-          <InventoryView
-            map={activeMap}
-            onInspectNode={(id) => {
-              setSelectedNodeId(id);
-              setSelectedLinkId(null);
-              setActiveView('topology');
-            }}
-            onOpenAddHost={() => {
-              setActiveView('topology');
-              setShowAddHost(true);
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-black text-xs text-slate-500 dark:text-zinc-400">
+                Loading inventory table...
+              </div>
+            }
+          >
+            <InventoryView
+              map={activeMap}
+              onInspectNode={(id) => {
+                setSelectedNodeId(id);
+                setSelectedLinkId(null);
+                setActiveView('topology');
+              }}
+              onOpenAddHost={() => {
+                setActiveView('topology');
+                setShowAddHost(true);
+              }}
+            />
+          </Suspense>
         )}
 
         {activeView === 'discover' && (
-          <DiscoveryView
-            existingNodes={activeMap.nodes}
-            onCommitDiscovered={handleCommitNodesAndLinks}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-black text-xs text-slate-500 dark:text-zinc-400">
+                Loading discovery console...
+              </div>
+            }
+          >
+            <DiscoveryView
+              existingNodes={activeMap.nodes}
+              onCommitDiscovered={handleCommitNodesAndLinks}
+            />
+          </Suspense>
         )}
 
         {activeView === 'import' && (
-          <ImportView onCommitImported={handleCommitNodesAndLinks} />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-black text-xs text-slate-500 dark:text-zinc-400">
+                Loading import tools...
+              </div>
+            }
+          >
+            <ImportView onCommitImported={handleCommitNodesAndLinks} />
+          </Suspense>
         )}
       </main>
 

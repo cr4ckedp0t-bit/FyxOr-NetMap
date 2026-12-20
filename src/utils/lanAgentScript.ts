@@ -1,6 +1,7 @@
 import type { LanScanResponse, NetworkLink, NetworkNode } from '../types/network';
 
-export const LOCAL_AGENT_URL = 'http://127.0.0.1:47821';
+import { LOCAL_AGENT_URL } from './lanAgentConstants';
+export { LOCAL_AGENT_URL };
 
 export const PORT_SCAN_PRESETS: Array<{ id: string; label: string; spec: string; description: string }> = [
   { id: 'common', label: 'Common Services (10 ports)', spec: '22,53,80,139,443,445,3389,5432,8080,9100', description: 'Fastest sweep (~1.5s)' },
@@ -670,9 +671,9 @@ function parsePortSpec(input, fallback, maxPorts = 65535) {
 }
 
 function isMetadataOrUnsafeIp(ip) {
-  const parts = String(ip).trim().split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
+  const clean = String(ip).trim();
+  if (!net.isIPv4(clean)) return true;
+  const [a, b] = clean.split('.').map(Number);
   return a === 0 || (a === 169 && b === 254) || a >= 224;
 }
 

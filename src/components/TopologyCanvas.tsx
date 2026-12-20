@@ -95,6 +95,18 @@ export function TopologyCanvas({
   >(null);
 
   const nodeMap = useMemo(() => new Map(map.nodes.map((n) => [n.id, n])), [map.nodes]);
+  const tracedNodeSet = useMemo(() => new Set(tracedPathNodeIds), [tracedPathNodeIds]);
+  const tracedLinkSet = useMemo(() => new Set(tracedPathLinkIds), [tracedPathLinkIds]);
+  const pendingDragRafRef = useRef<number | null>(null);
+  const pendingDragPayloadRef = useRef<{ type: 'pan'; x: number; y: number } | { type: 'node'; nodeId: string; x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingDragRafRef.current !== null) {
+        cancelAnimationFrame(pendingDragRafRef.current);
+      }
+    };
+  }, []);
 
   const matchingNodeIds = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -225,18 +237,49 @@ export function TopologyCanvas({
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragState) return;
     if (dragState.type === 'pan') {
-      setPan({
+      pendingDragPayloadRef.current = {
+        type: 'pan',
         x: dragState.origPanX + (e.clientX - dragState.startX),
         y: dragState.origPanY + (e.clientY - dragState.startY),
-      });
+      };
     } else if (dragState.type === 'node') {
       const dx = (e.clientX - dragState.startX) / zoom;
       const dy = (e.clientY - dragState.startY) / zoom;
-      onMoveNode(dragState.nodeId, Math.round(dragState.origX + dx), Math.round(dragState.origY + dy));
+      pendingDragPayloadRef.current = {
+        type: 'node',
+        nodeId: dragState.nodeId,
+        x: Math.round(dragState.origX + dx),
+        y: Math.round(dragState.origY + dy),
+      };
+    }
+    if (pendingDragRafRef.current === null) {
+      pendingDragRafRef.current = requestAnimationFrame(() => {
+        pendingDragRafRef.current = null;
+        const payload = pendingDragPayloadRef.current;
+        if (!payload) return;
+        if (payload.type === 'pan') {
+          setPan({ x: payload.x, y: payload.y });
+        } else {
+          onMoveNode(payload.nodeId, payload.x, payload.y);
+        }
+      });
     }
   };
 
   const handlePointerUp = () => {
+    if (pendingDragRafRef.current !== null) {
+      cancelAnimationFrame(pendingDragRafRef.current);
+      pendingDragRafRef.current = null;
+      const payload = pendingDragPayloadRef.current;
+      if (payload) {
+        if (payload.type === 'pan') {
+          setPan({ x: payload.x, y: payload.y });
+        } else {
+          onMoveNode(payload.nodeId, payload.x, payload.y);
+        }
+      }
+    }
+    pendingDragPayloadRef.current = null;
     setDragState(null);
   };
 
@@ -493,12 +536,12 @@ export function TopologyCanvas({
                 const target = nodeMap.get(link.target);
                 if (!source || !target) return null;
                 const isSelected = selectedLinkId === link.id;
-                const isTraced = tracedPathLinkIds.includes(link.id);
+                const isTraced = tracedLinkSet.has(link.id);
                 const dimmed =
                   (matchingNodeIds !== null &&
                     !matchingNodeIds.has(source.id) &&
                     !matchingNodeIds.has(target.id)) ||
-                  (tracedPathLinkIds.length > 0 && !isTraced);
+                  (tracedLinkSet.size > 0 && !isTraced);
 
                 const stroke = getLinkStroke(link, isSelected, isTraced);
                 const dash =
@@ -569,10 +612,10 @@ export function TopologyCanvas({
             {map.nodes.map((node) => {
               const isSelected = selectedNodeId === node.id;
               const isConnectSource = connectSourceId === node.id;
-              const isTraced = tracedPathNodeIds.includes(node.id);
+              const isTraced = tracedNodeSet.has(node.id);
               const dimmed =
                 (matchingNodeIds !== null && !matchingNodeIds.has(node.id)) ||
-                (tracedPathNodeIds.length > 0 && !isTraced);
+                (tracedNodeSet.size > 0 && !isTraced);
               const statusMeta = STATUS_META[node.status];
               const chipStyle = ROLE_CHIP_STYLES[node.role];
               const openPortCount = node.services.filter((s) => s.state === 'open').length;
@@ -605,31 +648,23 @@ export function TopologyCanvas({
                           : `${chipStyle.borderClass} hover:border-slate-400 dark:hover:border-zinc-500`
                   }`}
                 >
-                  {/* Top & Bottom Microchip Pins */}
+                  {/* Top & Bottom Microchip Pins (single CSS gradient bar each to minimize DOM nodes) */}
                   <div
-                    className="pointer-events-none absolute -top-1 left-5 right-5 flex justify-between"
+                    className="pointer-events-none absolute -top-1 left-5 right-5 h-1 opacity-75"
+                    style={{
+                      backgroundImage: `linear-gradient(to right, ${chipStyle.pinHex} 6px, transparent 6px)`,
+                      backgroundSize: '36px 100%',
+                    }}
                     aria-hidden="true"
-                  >
-                    {[0, 1, 2, 3, 4].map((pin) => (
-                      <span
-                        key={pin}
-                        className="w-1.5 h-1 rounded-t-[1px] opacity-75"
-                        style={{ backgroundColor: chipStyle.pinHex }}
-                      />
-                    ))}
-                  </div>
+                  />
                   <div
-                    className="pointer-events-none absolute -bottom-1 left-5 right-5 flex justify-between"
+                    className="pointer-events-none absolute -bottom-1 left-5 right-5 h-1 opacity-75"
+                    style={{
+                      backgroundImage: `linear-gradient(to right, ${chipStyle.pinHex} 6px, transparent 6px)`,
+                      backgroundSize: '36px 100%',
+                    }}
                     aria-hidden="true"
-                  >
-                    {[0, 1, 2, 3, 4].map((pin) => (
-                      <span
-                        key={pin}
-                        className="w-1.5 h-1 rounded-b-[1px] opacity-75"
-                        style={{ backgroundColor: chipStyle.pinHex }}
-                      />
-                    ))}
-                  </div>
+                  />
 
                   <div className="flex items-start gap-2.5">
                     <div

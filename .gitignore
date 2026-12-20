@@ -25,12 +25,26 @@ tls/
 *.key
 *.crt
 *.cer
+*.der
 *.p12
 *.pfx
+*.kdbx
+*.jks
+*.keystore
+*.ppk
+*.ovpn
+*.secret
+*.bak
+.npmrc
+.pypirc
+id_rsa*
+id_ed25519*
 workspace-store.json
 workspace-store.json.tmp
 metrics-history.json
 metrics-history.json.tmp
+*.db
+*.sqlite*
 
 # Packaged release archives
 *.zip

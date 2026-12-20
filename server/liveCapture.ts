@@ -338,13 +338,14 @@ function parseTcpdumpPacketBlock(
   const ttlMatch = rest.match(/ttl\s+(\d+)/i);
   const ttl = ttlMatch ? Number(ttlMatch[1]) : 64;
 
+  const cleanCtrl = (s: string) => s.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
   let transport: 'TCP' | 'UDP' | 'ICMP' | 'ARP' = 'TCP';
   let sourceIp = '0.0.0.0';
   let destinationIp = '0.0.0.0';
   let sourcePort: number | null = null;
   let destinationPort: number | null = null;
   let tcpFlags: string[] | undefined;
-  let info = rest.slice(0, 140);
+  let info = cleanCtrl(rest.slice(0, 140));
   let anomaly: SerializedLivePacket['anomaly'];
 
   if (/\bARP,\b/i.test(rest) || /\bethertype\s+ARP\b/i.test(rest)) {
@@ -509,12 +510,12 @@ function parseTcpdumpPacketBlock(
     protocol,
     transport,
     length,
-    info,
+    info: cleanCtrl(info),
     tcpFlags,
     ttl,
     anomaly,
     streamKey,
-    payloadPreview: printablePayload || info,
+    payloadPreview: printablePayload || cleanCtrl(info),
     rawBytesHex: rawBuf.toString('hex'),
     layers,
   };

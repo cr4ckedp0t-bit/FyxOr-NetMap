@@ -2,6 +2,18 @@
 
 All notable changes to **FyxOr NetMap** are documented in this file.
 
+## [2.6.3] - 2026-12-20
+
+### Performance
+- **Compact Metrics History Storage (v2)**: Switched `metrics-history.json` to compact tuple encoding (67% smaller on disk, measured 86.5 MB → 29.0 MB), added 60-second write coalescing, and fixed counter eviction cleanup.
+- **Faster Server & Streaming**: Added gzip response compression, immutable caching for hashed `/assets/*`, async `.zip` deflation, parallel webhook alert dispatch, and 200ms batched SSE packet streaming.
+- **Leaner Frontend & Smoother 2D/3D Rendering**: Split local agent constants, lazy-loaded secondary views (`index.js` 1,193.5 KB → 929.5 KB raw / 230.3 KB → 188.1 KB gzip), trimmed service worker precaching to 3 core assets, added `rAF`-throttled 2D dragging, debounced `localStorage` writes, memoized history chart SVG paths, and added 3D scene memoization with `visibilitychange` pause and material caching.
+
+### Security
+- **Release Pipeline & Installer Hardening**: Passed GitHub release workflow inputs via `env:` with strict semver tag validation, validated installer/launcher ports (`1–65535`), escaped launcher defaults, moved `install-linux.sh` health-check parameters to environment variables, and blocked newline characters in admin passwords and systemd fields.
+- **SNMPv2c/v3 & Network Safety**: Fixed BER length overflow and varbind loop guards, required a present signing key for authenticated non-report SNMPv3 responses, expanded outbound filtering to unwrap IPv4-compatible/NAT64/6to4 IPv6 addresses, and tightened local agent IPv4 validation.
+- **API, Archive & Runtime Hardening**: Tightened cross-origin API matching, switched admin passcode verification to async `scrypt`, bounded revoked session tracking, blocked backslashes/control chars in HTTP-to-HTTPS redirects, added a startup warning when binding non-loopback without `FYXOR_ADMIN_PASSWORD`, passed `--no-dereference` to `tar`, expanded sensitive file exclusions across archive downloads/`.dockerignore`/`.gitignore`, stripped control chars from packet capture summaries and `ntfy` headers, and tightened workspace/metrics validation.
+
 ## [2.6.2] - 2026-12-17
 
 ### Fixed

@@ -59,6 +59,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || [ "${PORT}" -lt 1 ] || [ "${PORT}" -gt 65535 ]; then
+  echo "Error: --port must be an integer between 1 and 65535 (got '${PORT}')." >&2
+  exit 1
+fi
+
 if ! command -v node >/dev/null 2>&1; then
   echo "Error: Node.js 20+ (22+ recommended) is required."
   echo "Install Node.js from https://nodejs.org/ or your distro package manager, then re-run."
@@ -230,14 +235,25 @@ if [ "${WITH_HTTPS}" -eq 1 ]; then
   SCHEME="https"
 fi
 
+DEFAULT_APP_DIR_Q=$(printf '%q' "${APP_DIR}")
+DEFAULT_CERT_Q=$(printf '%q' "${CERT_FILE}")
+DEFAULT_KEY_Q=$(printf '%q' "${KEY_FILE}")
+
 cat > "${BIN_DIR}/fyxor-netmap" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_DIR="${APP_DIR}"
+DEFAULT_APP_DIR=${DEFAULT_APP_DIR_Q}
+DEFAULT_CERT=${DEFAULT_CERT_Q}
+DEFAULT_KEY=${DEFAULT_KEY_Q}
+APP_DIR="\${DEFAULT_APP_DIR}"
 PORT="\${FYXOR_PORT:-${PORT}}"
-CERT_FILE="\${FYXOR_HTTPS_CERT:-${CERT_FILE}}"
-KEY_FILE="\${FYXOR_HTTPS_KEY:-${KEY_FILE}}"
+if ! [[ "\${PORT}" =~ ^[0-9]+$ ]] || [ "\${PORT}" -lt 1 ] || [ "\${PORT}" -gt 65535 ]; then
+  echo "Error: FYXOR_PORT must be an integer between 1 and 65535." >&2
+  exit 1
+fi
+CERT_FILE="\${FYXOR_HTTPS_CERT:-\$DEFAULT_CERT}"
+KEY_FILE="\${FYXOR_HTTPS_KEY:-\$DEFAULT_KEY}"
 SCHEME="${SCHEME}"
 if [ -n "\${CERT_FILE}" ] && [ -n "\${KEY_FILE}" ]; then
   SCHEME="https"
@@ -278,9 +294,9 @@ fi
 
 is_healthy() {
   if [ "\${SCHEME}" = "https" ] && [ -f "\${CERT_FILE}" ]; then
-    node -e "const https=require('node:https'),fs=require('node:fs');const req=https.get({host:'127.0.0.1',port:Number('\${PORT}'),path:'/api/health',ca:fs.readFileSync('\${CERT_FILE}'),timeout:1000},r=>process.exit(r.statusCode>=200&&r.statusCode<400?0:1));req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1);});" >/dev/null 2>&1
+    CHECK_CERT_FILE="\${CERT_FILE}" CHECK_PORT="\${PORT}" node -e "const https=require('node:https'),fs=require('node:fs'),crypto=require('node:crypto');const expected=new crypto.X509Certificate(fs.readFileSync(process.env.CHECK_CERT_FILE)).fingerprint256;const req=https.get({host:'127.0.0.1',port:Number(process.env.CHECK_PORT),path:'/api/health',rejectUnauthorized:false,timeout:1500},r=>{const fp=r.socket&&r.socket.getPeerCertificate?r.socket.getPeerCertificate().fingerprint256:'';r.resume();process.exit(fp===expected&&r.statusCode>=200&&r.statusCode<400?0:1);});req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1);});" >/dev/null 2>&1
   else
-    node -e "fetch('\${URL}/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1
+    CHECK_URL="\${URL}/api/health" node -e "fetch(process.env.CHECK_URL).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1
   fi
 }
 
@@ -405,6 +421,12 @@ if [ "${SERVER_MODE}" -eq 1 ]; then
   fi
 
   if [ -n "${NEW_PW}" ]; then
+    case "${NEW_PW}" in
+      *$'\n'*|*$'\r'*)
+        echo "Error: Admin password must not contain newline or carriage return characters." >&2
+        exit 1
+        ;;
+    esac
     if [ ! -f "${ENV_FILE}" ]; then
       printf '# FyxOr NetMap server environment\n' > "${ENV_FILE}"
     fi
@@ -420,6 +442,15 @@ if [ "${SERVER_MODE}" -eq 1 ]; then
     sudo chmod 600 "${ENV_FILE}" 2>/dev/null || chmod 600 "${ENV_FILE}" || true
     sudo chown "${RUN_USER}:${RUN_GROUP}" "${ENV_FILE}" 2>/dev/null || true
   fi
+
+  for _svc_val in "${RUN_USER}" "${APP_DIR}" "${NODE_BIN}" "${CERT_FILE}" "${KEY_FILE}"; do
+    case "${_svc_val}" in
+      *$'\n'*|*$'\r'*)
+        echo "Error: Invalid newline character detected in systemd service configuration." >&2
+        exit 1
+        ;;
+    esac
+  done
 
   TLS_ENV_LINES=""
   if [ "${WITH_HTTPS}" -eq 1 ]; then
@@ -468,15 +499,15 @@ WantedBy=multi-user.target
 SVCEOF
 
   sudo systemctl daemon-reload
-  sudo systemctl enable --now fyxor-netmap
+  sudo systemctl enable fyxor-netmap
   sudo systemctl restart fyxor-netmap
 
   HEALTH_JSON=""
   for _ in $(seq 1 30); do
     if [ "${SCHEME}" = "https" ] && [ -f "${CERT_FILE}" ]; then
-      HEALTH_JSON=$(node -e "const https=require('node:https'),fs=require('node:fs');const req=https.get({host:'127.0.0.1',port:Number('${PORT}'),path:'/api/health',ca:fs.readFileSync('${CERT_FILE}'),timeout:1000},r=>{let d='';r.on('data',c=>d+=c);r.on('end',()=>{if(r.statusCode>=200&&r.statusCode<400){process.stdout.write(d);process.exit(0);}process.exit(1);});});req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1);});" 2>/dev/null || true)
+      HEALTH_JSON=$(CHECK_CERT_FILE="${CERT_FILE}" CHECK_PORT="${PORT}" node -e "const https=require('node:https'),fs=require('node:fs'),crypto=require('node:crypto');const expected=new crypto.X509Certificate(fs.readFileSync(process.env.CHECK_CERT_FILE)).fingerprint256;const req=https.get({host:'127.0.0.1',port:Number(process.env.CHECK_PORT),path:'/api/health',rejectUnauthorized:false,timeout:1500},r=>{const fp=r.socket&&r.socket.getPeerCertificate?r.socket.getPeerCertificate().fingerprint256:'';if(fp!==expected){r.resume();process.exit(1);}let d='';r.on('data',c=>d+=c);r.on('end',()=>{if(r.statusCode>=200&&r.statusCode<400){process.stdout.write(d);process.exit(0);}process.exit(1);});});req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1);});" 2>/dev/null || true)
     else
-      HEALTH_JSON=$(node -e "fetch('http://127.0.0.1:${PORT}/api/health').then(async r=>{if(!r.ok)process.exit(1);process.stdout.write(await r.text());}).catch(()=>process.exit(1))" 2>/dev/null || true)
+      HEALTH_JSON=$(CHECK_URL="http://127.0.0.1:${PORT}/api/health" node -e "fetch(process.env.CHECK_URL).then(async r=>{if(!r.ok)process.exit(1);process.stdout.write(await r.text());}).catch(()=>process.exit(1))" 2>/dev/null || true)
     fi
     if [ -n "${HEALTH_JSON}" ]; then
       break
@@ -491,7 +522,7 @@ SVCEOF
     exit 1
   fi
 
-  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.2")
+  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.3")
   LIVE_AUTH=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(d.authRequired?'ENABLED':'DISABLED');" 2>/dev/null || echo "UNKNOWN")
   TCPDUMP_STATUS="not installed (run: sudo apt-get install -y tcpdump)"
   if command -v tcpdump >/dev/null 2>&1; then
@@ -509,7 +540,7 @@ SVCEOF
   fi
 else
   echo ""
-  echo "FyxOr NetMap v2.6.2 installed successfully!"
+  echo "FyxOr NetMap v2.6.3 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then

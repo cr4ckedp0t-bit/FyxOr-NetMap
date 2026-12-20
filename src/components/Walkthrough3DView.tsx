@@ -75,6 +75,21 @@ export function Walkthrough3DView({
   const onSelectNodeRef = useRef(onSelectNode);
   onSelectNodeRef.current = onSelectNode;
 
+  const mapRef = useRef<TopologyMap>(map);
+  mapRef.current = map;
+
+  // Only rebuild the entire WebGL scene when structural topology or theme changes
+  // (prevents full context tear-down on 15s monitoring polls or status updates).
+  const sceneSignature = useMemo(() => {
+    const nodeSig = map.nodes
+      .map((n) => `${n.id}:${n.role}:${Math.round(n.x)}:${Math.round(n.y)}:${n.subnet}:${n.hostname}:${n.ip}:${n.status}`)
+      .join('|');
+    const linkSig = map.links
+      .map((l) => `${l.id}:${l.source}>${l.target}:${l.type}`)
+      .join('|');
+    return `${map.id}::${isDark ? 'd' : 'l'}::${nodeSig}::${linkSig}`;
+  }, [map.id, map.nodes, map.links, isDark]);
+
   // Imperative bridge refs for teleporting/resetting from React controls
   const worldRef = useRef<BuiltTopologyWorld | null>(null);
   const lastMapIdRef = useRef<string | null>(null);
@@ -258,14 +273,15 @@ export function Walkthrough3DView({
     const camera = new THREE.PerspectiveCamera(62, width / height, 0.12, 260);
     camera.rotation.order = 'YXZ';
 
-    const world = buildTopologyWorld(map, isDark, renderer.capabilities.getMaxAnisotropy());
+    const currentMap = mapRef.current;
+    const world = buildTopologyWorld(currentMap, isDark, renderer.capabilities.getMaxAnisotropy());
     worldRef.current = world;
     scene.add(world.root);
 
     // Only reset player spawn when switching to a different map; preserve position during live host edits/probes
     const walkState = walkStateRef.current;
-    if (lastMapIdRef.current !== map.id) {
-      lastMapIdRef.current = map.id;
+    if (lastMapIdRef.current !== currentMap.id) {
+      lastMapIdRef.current = currentMap.id;
       walkState.pos.copy(world.spawnPosition);
       walkState.velX = 0;
       walkState.velZ = 0;
@@ -438,12 +454,12 @@ export function Walkthrough3DView({
     let disposed = false;
 
     const scheduleNext = (tickFn: () => void) => {
-      if (disposed) return;
+      if (disposed || document.hidden) return;
       if (isSoftwareGl) {
         const gl = renderer.getContext();
         gl.finish();
         timeoutId = setTimeout(() => {
-          if (!disposed) rafId = requestAnimationFrame(tickFn);
+          if (!disposed && !document.hidden) rafId = requestAnimationFrame(tickFn);
         }, 16);
       } else {
         rafId = requestAnimationFrame(tickFn);
@@ -451,7 +467,7 @@ export function Walkthrough3DView({
     };
 
     const tick = () => {
-      if (disposed) return;
+      if (disposed || document.hidden) return;
       const dt = Math.min(0.05, clock.getDelta());
       const elapsed = clock.elapsedTime;
       const mode = cameraModeRef.current;
@@ -586,12 +602,30 @@ export function Walkthrough3DView({
       scheduleNext(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        cancelAnimationFrame(rafId);
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      } else {
+        clock.getDelta(); // reset dt spike after tab resume
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
 
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
       if (timeoutId) clearTimeout(timeoutId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver.disconnect();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
@@ -613,7 +647,8 @@ export function Walkthrough3DView({
       renderer.dispose();
       mountEl.innerHTML = '';
     };
-  }, [map, isDark]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sceneSignature, isDark]);
 
   if (webglUnavailable) {
     return (

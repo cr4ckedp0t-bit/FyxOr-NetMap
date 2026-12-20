@@ -54,10 +54,48 @@ interface NodeMetricsRecord {
   lastInterfaces: InterfaceRateSnapshot[];
 }
 
+type RawPointTuple = [
+  number,
+  number | null,
+  number,
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+];
+
+type RollupBucketTuple = [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number | null,
+  number,
+  number,
+  number | null,
+  number,
+  number,
+  number | null,
+  number,
+  number,
+  number,
+  number,
+];
+
+interface PersistedMetricsNodeV2 {
+  h: string;
+  ip: string;
+  u: number;
+  r: RawPointTuple[];
+  b: RollupBucketTuple[];
+  i: InterfaceRateSnapshot[];
+}
+
 interface PersistedMetricsFile {
   version: number;
   updatedAt: string;
-  nodes: Record<string, NodeMetricsRecord>;
+  nodes: Record<string, NodeMetricsRecord | PersistedMetricsNodeV2>;
 }
 
 export interface NodeMetricsSummary {
@@ -183,26 +221,81 @@ export class MetricsHistoryStore implements IMetricsStore {
       const parsed = JSON.parse(raw) as Partial<PersistedMetricsFile>;
       if (parsed && parsed.nodes && typeof parsed.nodes === 'object') {
         const now = Date.now();
+        const isV2 = parsed.version === 2;
         for (const [nodeId, rec] of Object.entries(parsed.nodes)) {
           if (!nodeId || isDangerousKey(nodeId) || !rec || typeof rec !== 'object') continue;
           if (this.nodes.size >= MAX_TRACKED_NODES) break;
-          const cleanRaw = Array.isArray(rec.raw24h)
-            ? rec.raw24h.filter((p) => p && typeof p.ts === 'number' && now - p.ts <= RAW_24H_WINDOW_MS).slice(-MAX_RAW_24H_POINTS)
-            : [];
-          const cleanRollup = Array.isArray(rec.rollup30d)
-            ? rec.rollup30d
-                .filter((b) => b && typeof b.bucketStart === 'number' && now - b.bucketStart <= ROLLUP_30D_WINDOW_MS)
-                .slice(-MAX_ROLLUP_30D_BUCKETS)
-            : [];
-          this.nodes.set(nodeId, {
-            nodeId,
-            hostname: typeof rec.hostname === 'string' ? rec.hostname.slice(0, 128) : nodeId,
-            ip: typeof rec.ip === 'string' ? rec.ip.slice(0, 64) : '',
-            updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : now,
-            raw24h: cleanRaw,
-            rollup30d: cleanRollup,
-            lastInterfaces: Array.isArray(rec.lastInterfaces) ? rec.lastInterfaces.slice(0, 48) : [],
-          });
+
+          if (isV2 && 'r' in rec) {
+            const v2 = rec as PersistedMetricsNodeV2;
+            const cleanRaw: MetricSamplePoint[] = Array.isArray(v2.r)
+              ? v2.r
+                  .filter((t) => Array.isArray(t) && typeof t[0] === 'number' && now - t[0] <= RAW_24H_WINDOW_MS)
+                  .slice(-MAX_RAW_24H_POINTS)
+                  .map((t) => ({
+                    ts: t[0],
+                    latencyMs: t[1] ?? null,
+                    uptimePct: t[2] ?? 0,
+                    rxMbps: t[3] ?? null,
+                    txMbps: t[4] ?? null,
+                    cpuPct: t[5] ?? null,
+                    memPct: t[6] ?? null,
+                  }))
+              : [];
+            const cleanRollup: RollupBucket[] = Array.isArray(v2.b)
+              ? v2.b
+                  .filter((t) => Array.isArray(t) && typeof t[0] === 'number' && now - t[0] <= ROLLUP_30D_WINDOW_MS)
+                  .slice(-MAX_ROLLUP_30D_BUCKETS)
+                  .map((t) => ({
+                    bucketStart: t[0],
+                    count: t[1] ?? 0,
+                    upCount: t[2] ?? 0,
+                    latencySum: t[3] ?? 0,
+                    latencyCount: t[4] ?? 0,
+                    maxLatencyMs: t[5] ?? null,
+                    rxSum: t[6] ?? 0,
+                    rxCount: t[7] ?? 0,
+                    peakRxMbps: t[8] ?? null,
+                    txSum: t[9] ?? 0,
+                    txCount: t[10] ?? 0,
+                    peakTxMbps: t[11] ?? null,
+                    cpuSum: t[12] ?? 0,
+                    cpuCount: t[13] ?? 0,
+                    memSum: t[14] ?? 0,
+                    memCount: t[15] ?? 0,
+                  }))
+              : [];
+            this.nodes.set(nodeId, {
+              nodeId,
+              hostname: typeof v2.h === 'string' ? v2.h.slice(0, 128) : nodeId,
+              ip: typeof v2.ip === 'string' ? v2.ip.slice(0, 64) : '',
+              updatedAt: typeof v2.u === 'number' ? v2.u : now,
+              raw24h: cleanRaw,
+              rollup30d: cleanRollup,
+              lastInterfaces: Array.isArray(v2.i) ? v2.i.slice(0, 48) : [],
+            });
+          } else {
+            const v1 = rec as NodeMetricsRecord;
+            const cleanRaw = Array.isArray(v1.raw24h)
+              ? v1.raw24h
+                  .filter((p) => p && typeof p.ts === 'number' && now - p.ts <= RAW_24H_WINDOW_MS)
+                  .slice(-MAX_RAW_24H_POINTS)
+              : [];
+            const cleanRollup = Array.isArray(v1.rollup30d)
+              ? v1.rollup30d
+                  .filter((b) => b && typeof b.bucketStart === 'number' && now - b.bucketStart <= ROLLUP_30D_WINDOW_MS)
+                  .slice(-MAX_ROLLUP_30D_BUCKETS)
+              : [];
+            this.nodes.set(nodeId, {
+              nodeId,
+              hostname: typeof v1.hostname === 'string' ? v1.hostname.slice(0, 128) : nodeId,
+              ip: typeof v1.ip === 'string' ? v1.ip.slice(0, 64) : '',
+              updatedAt: typeof v1.updatedAt === 'number' ? v1.updatedAt : now,
+              raw24h: cleanRaw,
+              rollup30d: cleanRollup,
+              lastInterfaces: Array.isArray(v1.lastInterfaces) ? v1.lastInterfaces.slice(0, 48) : [],
+            });
+          }
         }
       }
     } catch {
@@ -213,10 +306,11 @@ export class MetricsHistoryStore implements IMetricsStore {
   private schedulePersist(): void {
     if (this.isCloudRuntime()) return;
     if (this.persistTimer) return;
+    // Coalesce writes over 60s to avoid rewriting large history snapshots on every sweep
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
       void this.flushToDisk();
-    }, 3000);
+    }, 60_000);
   }
 
   async flushToDisk(): Promise<void> {
@@ -225,12 +319,44 @@ export class MetricsHistoryStore implements IMetricsStore {
       this.persistTimer = null;
     }
     if (this.isCloudRuntime()) return;
-    const nodesObj: Record<string, NodeMetricsRecord> = Object.create(null);
+    const nodesObj: Record<string, PersistedMetricsNodeV2> = Object.create(null);
     for (const [id, rec] of this.nodes.entries()) {
-      nodesObj[id] = rec;
+      nodesObj[id] = {
+        h: rec.hostname,
+        ip: rec.ip,
+        u: rec.updatedAt,
+        r: rec.raw24h.map((p) => [
+          p.ts,
+          p.latencyMs,
+          p.uptimePct,
+          p.rxMbps,
+          p.txMbps,
+          p.cpuPct,
+          p.memPct,
+        ]),
+        b: rec.rollup30d.map((b) => [
+          b.bucketStart,
+          b.count,
+          b.upCount,
+          b.latencySum,
+          b.latencyCount,
+          b.maxLatencyMs,
+          b.rxSum,
+          b.rxCount,
+          b.peakRxMbps,
+          b.txSum,
+          b.txCount,
+          b.peakTxMbps,
+          b.cpuSum,
+          b.cpuCount,
+          b.memSum,
+          b.memCount,
+        ]),
+        i: rec.lastInterfaces,
+      };
     }
     const payload: PersistedMetricsFile = {
-      version: 1,
+      version: 2,
       updatedAt: new Date().toISOString(),
       nodes: nodesObj,
     };
@@ -249,6 +375,7 @@ export class MetricsHistoryStore implements IMetricsStore {
   }
 
   recordSample(input: RecordNodeMetricInput): void {
+    if (typeof input.nodeId !== 'string') return;
     const nodeId = input.nodeId.trim().slice(0, 96);
     if (!nodeId || isDangerousKey(nodeId)) return;
 
@@ -265,7 +392,14 @@ export class MetricsHistoryStore implements IMetricsStore {
             oldestId = id;
           }
         }
-        if (oldestId) this.nodes.delete(oldestId);
+        if (oldestId) {
+          this.nodes.delete(oldestId);
+          for (const key of this.prevCounters.keys()) {
+            if (key.startsWith(`${oldestId}:`)) {
+              this.prevCounters.delete(key);
+            }
+          }
+        }
       }
       rec = {
         nodeId,
@@ -387,10 +521,17 @@ export class MetricsHistoryStore implements IMetricsStore {
       rec.raw24h.push(point);
     }
 
-    // Prune raw24h outside 24h window
+    // Prune raw24h outside 24h window in a single splice
     const rawCutoff = now - RAW_24H_WINDOW_MS;
-    while (rec.raw24h.length > 0 && (rec.raw24h[0].ts < rawCutoff || rec.raw24h.length > MAX_RAW_24H_POINTS)) {
-      rec.raw24h.shift();
+    let rawTrimCount = 0;
+    while (
+      rawTrimCount < rec.raw24h.length &&
+      (rec.raw24h[rawTrimCount].ts < rawCutoff || rec.raw24h.length - rawTrimCount > MAX_RAW_24H_POINTS)
+    ) {
+      rawTrimCount += 1;
+    }
+    if (rawTrimCount > 0) {
+      rec.raw24h.splice(0, rawTrimCount);
     }
 
     // 2. Fold into 15-minute bucket for 30-day rollup retention
@@ -444,13 +585,18 @@ export class MetricsHistoryStore implements IMetricsStore {
       bucket.memCount += 1;
     }
 
-    // Prune rollup30d outside 30-day window
+    // Prune rollup30d outside 30-day window in a single splice
     const rollupCutoff = now - ROLLUP_30D_WINDOW_MS;
+    let rollupTrimCount = 0;
     while (
-      rec.rollup30d.length > 0 &&
-      (rec.rollup30d[0].bucketStart < rollupCutoff || rec.rollup30d.length > MAX_ROLLUP_30D_BUCKETS)
+      rollupTrimCount < rec.rollup30d.length &&
+      (rec.rollup30d[rollupTrimCount].bucketStart < rollupCutoff ||
+        rec.rollup30d.length - rollupTrimCount > MAX_ROLLUP_30D_BUCKETS)
     ) {
-      rec.rollup30d.shift();
+      rollupTrimCount += 1;
+    }
+    if (rollupTrimCount > 0) {
+      rec.rollup30d.splice(0, rollupTrimCount);
     }
 
     this.schedulePersist();

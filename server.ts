@@ -39,6 +39,8 @@ import {
 import { WorkspaceStoreAndDaemon, type DaemonProbeOutcome, type DaemonProbeTarget } from './server/storageAndDaemon';
 
 const execFileAsync = promisify(execFile);
+const deflateRawAsync = promisify(zlib.deflateRaw);
+const scryptAsync = promisify(crypto.scrypt);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.basename(__dirname) === 'dist' ? path.resolve(__dirname, '..') : __dirname;
@@ -149,9 +151,20 @@ function isMetadataOrUnsafeIp(ip: string): boolean {
   const h = parseIpv6Hextets(normalized);
   if (!h) return true;
   const allZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
-  if (allZeroPrefix && h[5] === 0 && h[6] === 0 && h[7] === 0) return true; // ::
-  if (allZeroPrefix && h[5] === 0xffff) {
+  // :: (unspecified)
+  if (allZeroPrefix && h[5] === 0 && h[6] === 0 && h[7] === 0) return true;
+  // IPv4-mapped (::ffff:a.b.c.d) & IPv4-compatible (::a.b.c.d)
+  if (allZeroPrefix && (h[5] === 0xffff || h[5] === 0)) {
     return isMetadataOrUnsafeIp(hextetsToIpv4(h[6], h[7]));
+  }
+  // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48)
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return isMetadataOrUnsafeIp(hextetsToIpv4(h[6], h[7]));
+  }
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+  // 6to4 (2002::/16) — check embedded IPv4 in hextets 1 & 2
+  if (h[0] === 0x2002) {
+    return isMetadataOrUnsafeIp(hextetsToIpv4(h[1], h[2]));
   }
   if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xff00) === 0xff00) return true;
   return false;
@@ -1954,33 +1967,38 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isAllowedApiOrigin(originHeader: string | undefined, reqHostHeader: string | undefined): boolean {
+function isAllowedApiOrigin(
+  originHeader: string | undefined,
+  reqHostHeader: string | undefined,
+  forwardedHostHeader?: string | undefined
+): boolean {
   if (!originHeader) return true;
   if (originHeader === 'null') return false;
   try {
     const parsed = new URL(originHeader);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const hostLower = parsed.hostname.toLowerCase();
-    if (['localhost', '127.0.0.1', '[::1]'].includes(hostLower)) {
-      return true;
-    }
-    if (
-      parsed.protocol === 'https:' &&
-      /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(hostLower)
-    ) {
-      return true;
-    }
     if (ALLOWED_SERVER_ORIGINS.includes(parsed.origin)) {
       return true;
     }
-    if (
-      reqHostHeader &&
-      isValidHostHeaderSyntax(reqHostHeader) &&
-      parsed.host.toLowerCase() === reqHostHeader.trim().toLowerCase()
-    ) {
+    const candidateHosts: string[] = [];
+    if (reqHostHeader && isValidHostHeaderSyntax(reqHostHeader)) {
+      candidateHosts.push(reqHostHeader.trim().toLowerCase());
+    }
+    if (isCloudRuntime() && forwardedHostHeader) {
+      const firstFwd = forwardedHostHeader.split(',')[0].trim();
+      if (firstFwd && isValidHostHeaderSyntax(firstFwd)) {
+        candidateHosts.push(firstFwd.toLowerCase());
+      }
+    }
+    if (candidateHosts.includes(parsed.host.toLowerCase())) {
       if (!isCloudRuntime() || /\.run\.app$/i.test(hostLower)) {
         return true;
       }
+    }
+    // Allow matching loopback host even without port mismatch only when no Host header is present
+    if (!reqHostHeader && ['localhost', '127.0.0.1', '[::1]'].includes(hostLower)) {
+      return true;
     }
     return false;
   } catch {
@@ -2024,10 +2042,10 @@ const SESSION_TTL_SEC = 12 * 60 * 60;
 const revokedSessionJtis = new Map<string, number>();
 const oneTimeTickets = new Map<string, { purpose: 'packets' | 'download'; expiresAt: number }>();
 
-function verifyAdminPasscode(candidate: string): boolean {
+async function verifyAdminPasscode(candidate: string): Promise<boolean> {
   if (!ADMIN_AUTH_ENABLED || !ADMIN_PASSCODE_SALT || !ADMIN_PASSCODE_HASH) return false;
   if (!candidate || candidate.length > 256) return false;
-  const derived = crypto.scryptSync(candidate, ADMIN_PASSCODE_SALT, 32);
+  const derived = (await scryptAsync(candidate, ADMIN_PASSCODE_SALT, 32)) as Buffer;
   return crypto.timingSafeEqual(derived, ADMIN_PASSCODE_HASH);
 }
 
@@ -2352,6 +2370,89 @@ async function createServer() {
   app.use('/api/workspace', express.json({ limit: '2mb' }));
   app.use(express.json({ limit: '64kb' }));
 
+  // Lightweight gzip compression for JSON API & static text assets (skips SSE & binary downloads)
+  app.use((req, res, next) => {
+    const acceptEncoding = req.headers['accept-encoding'];
+    if (
+      typeof acceptEncoding !== 'string' ||
+      !acceptEncoding.includes('gzip') ||
+      req.path === '/api/packets/stream' ||
+      req.path.startsWith('/api/download/')
+    ) {
+      next();
+      return;
+    }
+
+    const origWrite = res.write.bind(res);
+    const origEnd = res.end.bind(res);
+    let gzip: zlib.Gzip | null = null;
+    let decided = false;
+
+    const shouldCompress = (): boolean => {
+      if (res.getHeader('Content-Encoding')) return false;
+      const ct = String(res.getHeader('Content-Type') || '');
+      if (!ct) return false;
+      return /(?:json|text|javascript|ecmascript|css|svg|xml|manifest)/i.test(ct);
+    };
+
+    const ensureGzip = (chunkLen: number): zlib.Gzip | null => {
+      if (decided) return gzip;
+      decided = true;
+      if (chunkLen < 1024 || !shouldCompress()) {
+        return null;
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.removeHeader('Content-Length');
+      gzip = zlib.createGzip({ level: 4 });
+      gzip.on('data', (compressed: Buffer) => {
+        if (!res.destroyed) origWrite(compressed);
+      });
+      gzip.on('drain', () => {
+        res.emit('drain');
+      });
+      gzip.on('error', () => {
+        if (!res.writableEnded) origEnd();
+      });
+      gzip.on('end', () => {
+        if (!res.writableEnded) origEnd();
+      });
+      res.once('close', () => {
+        gzip?.destroy();
+      });
+      return gzip;
+    };
+
+    res.write = ((chunk: unknown, encodingOrCb?: unknown, cb?: unknown) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk, (typeof encodingOrCb === 'string' ? encodingOrCb : 'utf8') as BufferEncoding) : null;
+      if (buf && !res.headersSent) {
+        const stream = ensureGzip(buf.length);
+        if (stream) return stream.write(buf);
+      } else if (gzip && buf) {
+        return gzip.write(buf);
+      }
+      return origWrite(chunk as never, encodingOrCb as never, cb as never);
+    }) as typeof res.write;
+
+    res.end = ((chunk?: unknown, encodingOrCb?: unknown, cb?: unknown) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk, (typeof encodingOrCb === 'string' ? encodingOrCb : 'utf8') as BufferEncoding) : null;
+      if (buf && !decided) {
+        const stream = ensureGzip(buf.length);
+        if (stream) {
+          stream.end(buf);
+          return res;
+        }
+      } else if (gzip) {
+        if (buf) gzip.end(buf);
+        else gzip.end();
+        return res;
+      }
+      return origEnd(chunk as never, encodingOrCb as never, cb as never);
+    }) as typeof res.end;
+
+    next();
+  });
+
   // Baseline browser & API security headers (iframe-compatible CSP without X-Frame-Options)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -2377,7 +2478,9 @@ async function createServer() {
     }
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     const reqHost = typeof req.headers.host === 'string' ? req.headers.host : undefined;
-    if (!isAllowedApiOrigin(origin, reqHost)) {
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : undefined;
+    if (!isAllowedApiOrigin(origin, reqHost, forwardedHost)) {
       res.status(403).json({ error: 'Untrusted request origin.' });
       return;
     }
@@ -2477,7 +2580,7 @@ async function createServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.6.2',
+      version: '2.6.3',
       edition: COMMUNITY_EDITION_LIMITS.edition,
       limits: COMMUNITY_EDITION_LIMITS,
       pollerMode: discoveryPoller.mode,
@@ -2511,7 +2614,7 @@ async function createServer() {
     });
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!ADMIN_AUTH_ENABLED) {
       res.json({ authRequired: false, authenticated: true });
@@ -2526,7 +2629,7 @@ async function createServer() {
       res.status(400).json({ error: 'Passcode is required.' });
       return;
     }
-    if (!verifyAdminPasscode(req.body.password)) {
+    if (!(await verifyAdminPasscode(req.body.password))) {
       res.status(401).json({ error: 'Invalid server passcode.' });
       return;
     }
@@ -2545,6 +2648,10 @@ async function createServer() {
       const nowSec = Math.floor(Date.now() / 1000);
       for (const [jti, exp] of revokedSessionJtis.entries()) {
         if (exp <= nowSec) revokedSessionJtis.delete(jti);
+      }
+      if (revokedSessionJtis.size >= 1024) {
+        const oldest = revokedSessionJtis.keys().next().value;
+        if (oldest !== undefined) revokedSessionJtis.delete(oldest);
       }
       revokedSessionJtis.set(verified.jti, verified.exp);
     }
@@ -2627,7 +2734,28 @@ async function createServer() {
   }
 
   const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
-  const SENSITIVE_ARCHIVE_EXTENSIONS = ['.log', '.pem', '.key', '.crt', '.cer', '.der', '.p12', '.pfx', '.kdbx', '.sqlite', '.sqlite3', '.db', '.zip', '.tar.gz'];
+  const SENSITIVE_ARCHIVE_EXTENSIONS = [
+    '.log',
+    '.pem',
+    '.key',
+    '.crt',
+    '.cer',
+    '.der',
+    '.p12',
+    '.pfx',
+    '.kdbx',
+    '.jks',
+    '.keystore',
+    '.ppk',
+    '.ovpn',
+    '.secret',
+    '.bak',
+    '.sqlite',
+    '.sqlite3',
+    '.db',
+    '.zip',
+    '.tar.gz',
+  ];
 
   function isExcludedBundleName(base: string): boolean {
     const lower = base.toLowerCase();
@@ -2704,14 +2832,14 @@ async function createServer() {
     return { time, dosDate };
   }
 
-  function buildZipArchive(files: Array<{ name: string; data: Buffer; mode: number; mtime: Date }>): Buffer {
+  async function buildZipArchive(files: Array<{ name: string; data: Buffer; mode: number; mtime: Date }>): Promise<Buffer> {
     const localChunks: Buffer[] = [];
     const centralChunks: Buffer[] = [];
     let offset = 0;
 
     for (const file of files) {
       const nameBuf = Buffer.from(file.name, 'utf8');
-      const compressed = zlib.deflateRawSync(file.data, { level: 6 });
+      const compressed = (await deflateRawAsync(file.data, { level: 6 })) as Buffer;
       const crc = crc32(file.data);
       const isExecutable = (file.mode & 0o111) !== 0 || file.name.endsWith('.sh');
       const externalAttrs = ((isExecutable ? 0o100755 : 0o100644) << 16) >>> 0;
@@ -2804,6 +2932,7 @@ async function createServer() {
     const tarProc = spawn(
       'tar',
       [
+        '--no-dereference',
         '--exclude=node_modules',
         '--exclude=release',
         '--exclude=dev-dist',
@@ -2822,6 +2951,10 @@ async function createServer() {
         '--exclude=.env.staging',
         '--exclude=.env.test',
         '--exclude=.env.secret',
+        '--exclude=.env.bak',
+        '--exclude=.env.backup',
+        '--exclude=.env.old',
+        '--exclude=.env.save',
         '--exclude=.npmrc',
         '--exclude=.pypirc',
         '--exclude=.DS_Store',
@@ -2836,6 +2969,12 @@ async function createServer() {
         '--exclude=*.p12',
         '--exclude=*.pfx',
         '--exclude=*.kdbx',
+        '--exclude=*.jks',
+        '--exclude=*.keystore',
+        '--exclude=*.ppk',
+        '--exclude=*.ovpn',
+        '--exclude=*.secret',
+        '--exclude=*.bak',
         '--exclude=*.sqlite*',
         '--exclude=*.db',
         '--exclude=*.zip',
@@ -2901,7 +3040,7 @@ async function createServer() {
         await collectBundleFiles(item, files, budget);
       }
 
-      const zipBuf = buildZipArchive(files);
+      const zipBuf = await buildZipArchive(files);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="fyxor-netmap-latest.zip"');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -3491,6 +3630,10 @@ async function createServer() {
       return;
     }
     const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId.trim().slice(0, 96) : undefined;
+    if (nodeId && (nodeId === '__proto__' || nodeId === 'constructor' || nodeId === 'prototype')) {
+      res.status(400).json({ error: 'Invalid nodeId.' });
+      return;
+    }
     await metricsStore.clearHistory(nodeId || undefined);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
@@ -3792,11 +3935,32 @@ async function createServer() {
       res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
+    // Batch live packets over 200ms windows (cap 120 frames/batch) so busy LANs never stall the browser
+    let packetBatch: unknown[] = [];
+    const MAX_BATCH_SIZE = 120;
+    let backpressured = false;
+    res.on('drain', () => {
+      backpressured = false;
+    });
+    const flushBatch = () => {
+      if (packetBatch.length === 0 || res.writableEnded || backpressured) return;
+      const toSend = packetBatch;
+      packetBatch = [];
+      const ok = res.write(`event: packets\ndata: ${JSON.stringify(toSend)}\n\n`);
+      if (!ok) backpressured = true;
+    };
+    const batchTimer = setInterval(flushBatch, 200);
+
     const heartbeat = setInterval(() => {
       if (!res.writableEnded) {
         res.write(': keepalive\n\n');
       }
     }, 15000);
+
+    const cleanupTimers = () => {
+      clearInterval(batchTimer);
+      clearInterval(heartbeat);
+    };
 
     try {
       const handle = await startLivePacketCapture({
@@ -3804,22 +3968,28 @@ async function createServer() {
         preset,
         hostFilter,
         portFilter,
-        onPacket: (packet) => sendEvent('packet', packet),
+        onPacket: (packet) => {
+          if (packetBatch.length >= MAX_BATCH_SIZE) {
+            packetBatch.shift();
+          }
+          packetBatch.push(packet);
+        },
         onStatus: (status) => {
+          flushBatch();
           sendEvent('status', status);
           if (status.state === 'error' || status.state === 'closed') {
-            clearInterval(heartbeat);
+            cleanupTimers();
             if (!res.writableEnded) res.end();
           }
         },
       });
 
       req.on('close', () => {
-        clearInterval(heartbeat);
+        cleanupTimers();
         handle.stop();
       });
     } catch (err) {
-      clearInterval(heartbeat);
+      cleanupTimers();
       sendEvent('status', {
         state: 'error',
         message: err instanceof Error ? err.message : 'Unable to start live packet capture.',
@@ -3929,6 +4099,9 @@ export class ErrorOverlay extends BaseHTMLElement {}
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            // Vite emits content-hashed filenames in dist/assets/
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })
@@ -3956,8 +4129,14 @@ export class ErrorOverlay extends BaseHTMLElement {}
     const proto = tlsEnabled ? 'https' : 'http';
     const lanScan = isEnvTruthy(process.env.FYXOR_ALLOW_LOCAL_SCAN) ? 'enabled' : 'loopback-only';
     console.log(
-      `FyxOr NetMap v2.6.2 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
+      `FyxOr NetMap v2.6.3 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
     );
+    const isLoopbackBind = BIND_HOST === '127.0.0.1' || BIND_HOST === '::1' || BIND_HOST === 'localhost';
+    if (!isCloudRuntime() && !isLoopbackBind && !ADMIN_AUTH_ENABLED) {
+      console.warn(
+        `[SECURITY WARNING] Binding ${BIND_HOST}:${PORT} without FYXOR_ADMIN_PASSWORD exposes scanning, live capture, and workspace APIs to anyone on the reachable network. Set FYXOR_ADMIN_PASSWORD in .env or Docker environment.`
+      );
+    }
   });
 
   const redirectPortRaw = Number(process.env.FYXOR_HTTPS_REDIRECT_PORT);
@@ -3978,9 +4157,13 @@ export class ErrorOverlay extends BaseHTMLElement {}
       const hostname = hostHeader.startsWith('[')
         ? hostHeader.slice(0, hostHeader.indexOf(']') + 1)
         : hostHeader.split(':')[0];
-      const rawUrl = typeof req.url === 'string' && req.url.startsWith('/') && !req.url.startsWith('//')
-        ? req.url
-        : '/';
+      const rawUrl =
+        typeof req.url === 'string' &&
+        req.url.startsWith('/') &&
+        !req.url.startsWith('//') &&
+        !/[\x00-\x1f\x7f\\]/.test(req.url)
+          ? req.url
+          : '/';
       const portSuffix = PORT === 443 ? '' : `:${PORT}`;
       res.writeHead(308, {
         Location: `https://${hostname}${portSuffix}${rawUrl}`,
