@@ -1,3 +1,7 @@
+declare const __APP_VERSION__: string;
+
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.6.3';
+
 export type WorkspaceView = 'topology' | 'walkthrough' | 'monitor' | 'packets' | 'inventory' | 'discover' | 'import';
 
 interface TopBarProps {
@@ -32,9 +36,14 @@ export function TopBar({
       <button
         type="button"
         onClick={() => onSelectView('topology')}
-        className="font-display text-lg font-bold tracking-normal [word-spacing:0.24em] text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
+        className="flex items-baseline gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
       >
-        FyxOr NetMap
+        <span className="font-display text-lg font-bold tracking-normal [word-spacing:0.24em] text-slate-900 dark:text-white">
+          FyxOr NetMap
+        </span>
+        <span className="font-mono text-xs font-semibold tabular-nums text-blue-600 dark:text-sky-400">
+          v{APP_VERSION}
+        </span>
       </button>
 
       <nav className="flex items-center gap-6 overflow-x-auto" aria-label="Primary">
