@@ -1,0 +1,1029 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FyxOr NetMap v2.6.3 — LinkedIn Carousel Presentation</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&family=Public+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg-page: #050608;
+        --bg-slide: #090b0f;
+        --bg-surface: #11151d;
+        --bg-surface-alt: #151b26;
+        --border: #222938;
+        --border-strong: #2e384d;
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8a99b2;
+        --accent: #38bdf8;
+        --accent-deep: #0284c7;
+        --accent-soft: rgba(56, 189, 248, 0.1);
+        --ok: #34d399;
+      }
+
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        background: var(--bg-page);
+        color: var(--text-primary);
+        font-family: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      /* On-screen export toolbar (hidden in PDF) */
+      .print-toolbar {
+        position: sticky;
+        top: 0;
+        z-index: 50;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding: 14px 28px;
+        background: rgba(9, 11, 15, 0.94);
+        backdrop-filter: blur(10px);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .toolbar-brand {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 16px;
+        font-weight: 700;
+        color: var(--text-primary);
+        white-space: nowrap;
+      }
+
+      .toolbar-brand .ver {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--accent);
+      }
+
+      .toolbar-hint {
+        font-size: 13px;
+        color: var(--text-muted);
+      }
+
+      .toolbar-btn {
+        appearance: none;
+        border: 0;
+        border-radius: 8px;
+        padding: 10px 18px;
+        background: var(--accent);
+        color: #04101a;
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: opacity 0.15s ease;
+      }
+
+      .toolbar-btn:hover {
+        opacity: 0.9;
+      }
+
+      .deck {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 40px;
+        padding: 40px 24px 72px;
+      }
+
+      /* LinkedIn optimal 4:5 portrait carousel slide (1080 x 1350) */
+      .slide {
+        position: relative;
+        width: 1080px;
+        height: 1350px;
+        background: var(--bg-slide);
+        border: 1px solid var(--border);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        padding: 64px 72px 58px;
+        box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+      }
+
+      /* Subtle architectural top hairline accent */
+      .slide::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 4px;
+        background: linear-gradient(90deg, var(--accent-deep) 0%, var(--accent) 45%, rgba(56, 189, 248, 0.08) 100%);
+      }
+
+      .slide-header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 24px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .brand-lockup {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        color: var(--text-primary);
+      }
+
+      .brand-lockup .ver {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--accent);
+      }
+
+      .slide-meta {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 15px;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-muted);
+      }
+
+      .slide-body {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 34px;
+        padding: 28px 0;
+      }
+
+      .kicker {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 16px;
+        font-weight: 500;
+        color: var(--accent);
+        letter-spacing: 0.02em;
+      }
+
+      h1 {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 62px;
+        font-weight: 800;
+        line-height: 1.08;
+        letter-spacing: -0.03em;
+        color: var(--text-primary);
+        text-wrap: balance;
+      }
+
+      h2 {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 50px;
+        font-weight: 800;
+        line-height: 1.12;
+        letter-spacing: -0.025em;
+        color: var(--text-primary);
+        text-wrap: balance;
+      }
+
+      .lead {
+        font-size: 25px;
+        line-height: 1.5;
+        color: var(--text-secondary);
+        max-width: 880px;
+      }
+
+      .accent-text {
+        color: var(--accent);
+      }
+
+      /* Clean editorial feature list */
+      .points {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+
+      .points li {
+        display: grid;
+        grid-template-columns: 44px 1fr;
+        align-items: start;
+        gap: 16px;
+        padding: 20px 24px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+      }
+
+      .point-num {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 18px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: var(--accent);
+        padding-top: 3px;
+      }
+
+      .point-title {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 23px;
+        font-weight: 700;
+        color: var(--text-primary);
+        margin-bottom: 6px;
+      }
+
+      .point-desc {
+        font-size: 19px;
+        line-height: 1.48;
+        color: var(--text-secondary);
+      }
+
+      /* Compact points for screenshot slides */
+      .points.compact {
+        gap: 14px;
+      }
+
+      .points.compact li {
+        padding: 16px 22px;
+      }
+
+      .points.compact .point-title {
+        font-size: 21px;
+        margin-bottom: 4px;
+      }
+
+      .points.compact .point-desc {
+        font-size: 18px;
+      }
+
+      /* Screenshot showcase frame */
+      .media-frame {
+        position: relative;
+        width: 100%;
+        height: 460px;
+        border-radius: 16px;
+        overflow: hidden;
+        background: linear-gradient(145deg, #0d131f 0%, #111827 60%, #0a101b 100%);
+        border: 1px solid var(--border-strong);
+      }
+
+      .media-frame.tall {
+        height: 510px;
+      }
+
+      .media-frame img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: top center;
+        display: block;
+      }
+
+      .media-fallback {
+        position: absolute;
+        inset: 0;
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        padding: 32px;
+        text-align: center;
+        color: var(--text-muted);
+      }
+
+      .media-frame.is-fallback img {
+        display: none;
+      }
+
+      .media-frame.is-fallback .media-fallback {
+        display: flex;
+      }
+
+      /* 2-column metric / comparison grid */
+      .grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 20px;
+      }
+
+      .spec-card {
+        padding: 26px 28px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .spec-label {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 14px;
+        color: var(--text-muted);
+      }
+
+      .spec-value {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 32px;
+        font-weight: 800;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-primary);
+        line-height: 1.15;
+      }
+
+      .spec-note {
+        font-size: 18px;
+        line-height: 1.45;
+        color: var(--text-secondary);
+      }
+
+      /* Comparison table on Slide 2 */
+      .compare-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 22px;
+      }
+
+      .compare-col {
+        padding: 28px 30px;
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        background: var(--bg-surface);
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .compare-col.highlight {
+        background: linear-gradient(180deg, rgba(56, 189, 248, 0.08) 0%, #11151d 100%);
+        border-color: rgba(56, 189, 248, 0.35);
+      }
+
+      .compare-heading {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 24px;
+        font-weight: 700;
+        color: var(--text-primary);
+        padding-bottom: 14px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .compare-list {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        font-size: 19px;
+        line-height: 1.45;
+        color: var(--text-secondary);
+      }
+
+      .compare-list li {
+        display: flex;
+        gap: 12px;
+      }
+
+      .compare-mark {
+        font-family: 'JetBrains Mono', monospace;
+        font-weight: 600;
+        color: var(--text-muted);
+      }
+
+      .compare-col.highlight .compare-mark {
+        color: var(--accent);
+      }
+
+      /* Packet terminal preview for Slide 7 */
+      .terminal-panel {
+        background: #070a0f;
+        border: 1px solid var(--border-strong);
+        border-radius: 16px;
+        padding: 26px 28px;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 16px;
+        line-height: 1.75;
+        color: var(--text-secondary);
+      }
+
+      .terminal-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding-bottom: 14px;
+        margin-bottom: 16px;
+        border-bottom: 1px solid var(--border);
+        color: var(--text-muted);
+        font-size: 14px;
+      }
+
+      .pkt-row {
+        display: grid;
+        grid-template-columns: 96px 84px 1fr 120px;
+        gap: 14px;
+        padding: 6px 0;
+        border-bottom: 1px solid rgba(34, 41, 56, 0.55);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pkt-row:last-child {
+        border-bottom: 0;
+      }
+
+      .pkt-proto {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .pkt-ok {
+        color: var(--ok);
+      }
+
+      /* Code command block on Slide 8 */
+      .cmd-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .cmd-block {
+        padding: 22px 26px;
+        border-radius: 14px;
+        background: #070a0f;
+        border: 1px solid var(--border-strong);
+      }
+
+      .cmd-label {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 17px;
+        font-weight: 700;
+        color: var(--text-secondary);
+        margin-bottom: 10px;
+      }
+
+      .cmd-code {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 21px;
+        font-weight: 500;
+        color: var(--accent);
+        word-break: break-word;
+      }
+
+      .cta-box {
+        padding: 28px 32px;
+        border-radius: 16px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .cta-title {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 26px;
+        font-weight: 800;
+        color: var(--text-primary);
+      }
+
+      .cta-sub {
+        font-size: 20px;
+        line-height: 1.45;
+        color: var(--text-secondary);
+      }
+
+      .slide-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding-top: 22px;
+        border-top: 1px solid var(--border);
+        font-size: 16px;
+        color: var(--text-muted);
+      }
+
+      .footer-meta {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .swipe-cue {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-weight: 700;
+        color: var(--accent);
+      }
+
+      /* Print to 1080x1350 PDF pages */
+      @page {
+        size: 1080px 1350px;
+        margin: 0;
+      }
+
+      @media print {
+        html,
+        body {
+          background: var(--bg-slide);
+          margin: 0;
+          padding: 0;
+        }
+
+        .print-toolbar {
+          display: none !important;
+        }
+
+        .deck {
+          display: block;
+          padding: 0;
+          gap: 0;
+        }
+
+        .slide {
+          width: 1080px;
+          height: 1350px;
+          margin: 0;
+          border: 0;
+          box-shadow: none;
+          page-break-after: always;
+          break-after: page;
+        }
+
+        .slide:last-child {
+          page-break-after: auto;
+          break-after: auto;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="print-toolbar">
+      <div class="toolbar-brand">
+        <span>FyxOr NetMap</span>
+        <span class="ver">v2.6.3</span>
+        <span style="color: #8a99b2; font-weight: 500; font-size: 14px">· LinkedIn Carousel Deck (8 Slides · 1080×1350)</span>
+      </div>
+      <div class="toolbar-hint">
+        In the print dialog: Destination <strong>Save as PDF</strong> · Margins <strong>None</strong> · Enable <strong>Background graphics</strong>
+      </div>
+      <button type="button" class="toolbar-btn" id="printBtn">Save as LinkedIn PDF</button>
+    </div>
+
+    <main class="deck">
+      <!-- SLIDE 1: COVER -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">01 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Open Source · MIT License · Self-Hosted</div>
+          <h1>Map, Monitor &amp; Walk Through Your Network in <span class="accent-text">One Lightweight App.</span></h1>
+          <p class="lead">
+            Zero-agent LAN &amp; SNMPv3 discovery, interactive 2D/3D topology, 24/7 monitoring, 30-day history, and live packet capture—without Postgres, InfluxDB, or Grafana.
+          </p>
+          <div class="media-frame tall">
+            <img
+              src="screenshots/topology-2d.png"
+              alt="FyxOr NetMap interactive 2D network topology canvas"
+              referrerpolicy="no-referrer"
+              onerror="this.parentElement.classList.add('is-fallback')"
+            />
+            <div class="media-fallback">
+              <strong style="color: #f8fafc; font-size: 22px">Interactive 2D Topology Canvas</strong>
+              <span>Place screenshots/topology-2d.png alongside this file to preview</span>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>Node.js 18.19+ Runtime</span>
+            <span>·</span>
+            <span>Docker &amp; Linux Systemd</span>
+            <span>·</span>
+            <span>Native HTTPS</span>
+          </div>
+          <div class="swipe-cue">Swipe to explore →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 2: THE PROBLEM -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">02 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">The Problem</div>
+          <h2>Network Visibility Shouldn't Require Half a Data Center.</h2>
+          <p class="lead">
+            Homelabs, branch offices, and lean IT teams need live topology and health visibility—not a multi-container observability stack to babysit.
+          </p>
+
+          <div class="compare-grid">
+            <div class="compare-col">
+              <div class="compare-heading">Traditional NMS Stacks</div>
+              <ul class="compare-list">
+                <li><span class="compare-mark">×</span><span>Requires Postgres, InfluxDB, Grafana, and message brokers</span></li>
+                <li><span class="compare-mark">×</span><span>Hours of YAML wiring and per-host agent rollouts</span></li>
+                <li><span class="compare-mark">×</span><span>Heavy RAM and CPU footprint on spare hardware</span></li>
+                <li><span class="compare-mark">×</span><span>Static diagrams go stale the day a new device joins</span></li>
+              </ul>
+            </div>
+
+            <div class="compare-col highlight">
+              <div class="compare-heading">FyxOr NetMap</div>
+              <ul class="compare-list">
+                <li><span class="compare-mark">✓</span><span>Single Node.js runtime with compact on-disk storage</span></li>
+                <li><span class="compare-mark">✓</span><span>Zero agents—discovers hosts &amp; switches over standard protocols</span></li>
+                <li><span class="compare-mark">✓</span><span>Runs cleanly on Raspberry Pi, mini-PCs, or old OptiPlex boxes</span></li>
+                <li><span class="compare-mark">✓</span><span>Live topology, metrics, alerts, and packet capture in one UI</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>Built for homelabs, edge sites &amp; sysadmins</span>
+          </div>
+          <div class="swipe-cue">Next: Architecture →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 3: SINGLE RUNTIME -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">03 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Architecture &amp; Footprint</div>
+          <h2>Built to Stay Slim, Fast &amp; Production-Hardened.</h2>
+          <p class="lead">
+            Deploy as a headless Linux service, a Docker container, or a local desktop app—with security baked in from the start.
+          </p>
+
+          <div class="grid-2">
+            <div class="spec-card">
+              <div class="spec-label">01 · Capacity</div>
+              <div class="spec-value">100 Nodes / Map</div>
+              <div class="spec-note">Bounded 12-worker concurrent polling prevents CPU and UDP spikes on low-power hosts.</div>
+            </div>
+            <div class="spec-card">
+              <div class="spec-label">02 · Storage Efficiency</div>
+              <div class="spec-value">67% Smaller</div>
+              <div class="spec-note">Compact v2 tuple encoding retains 30 days of telemetry on disk with zero external database.</div>
+            </div>
+            <div class="spec-card">
+              <div class="spec-label">03 · Security</div>
+              <div class="spec-value">TLS 1.2+ &amp; scrypt</div>
+              <div class="spec-note">Native HTTPS generator, optional passcode auth, hardened systemd service, and zero npm/bun advisories.</div>
+            </div>
+            <div class="spec-card">
+              <div class="spec-label">04 · Hardware Support</div>
+              <div class="spec-value">Node 18.19+</div>
+              <div class="spec-note">Pre-built Linux release tarballs install cleanly on older servers with no local build step.</div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>Single Runtime</span>
+            <span>·</span>
+            <span>Zero External DBs</span>
+            <span>·</span>
+            <span>MIT Licensed</span>
+          </div>
+          <div class="swipe-cue">Next: Discovery →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 4: ZERO-AGENT DISCOVERY -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">04 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Layer-2 &amp; Layer-3 Discovery</div>
+          <h2>Zero-Agent LAN &amp; SNMPv3 Switch Mapping.</h2>
+
+          <div class="media-frame">
+            <img
+              src="screenshots/discover-snmpv3.png"
+              alt="SNMPv3, LLDP, and CDP switch discovery console"
+              referrerpolicy="no-referrer"
+              onerror="this.parentElement.classList.add('is-fallback')"
+            />
+            <div class="media-fallback">
+              <strong style="color: #f8fafc; font-size: 22px">SNMPv3 · LLDP · CDP Discovery</strong>
+              <span>Place screenshots/discover-snmpv3.png alongside this file to preview</span>
+            </div>
+          </div>
+
+          <ul class="points compact">
+            <li>
+              <div class="point-num">01</div>
+              <div>
+                <div class="point-title">Active &amp; Passive LAN Discovery</div>
+                <div class="point-desc">Combines ARP neighbor tables, ICMP ping, SSDP/UPnP, mDNS/Bonjour, TCP service probing, and OUI vendor fingerprinting.</div>
+              </div>
+            </li>
+            <li>
+              <div class="point-num">02</div>
+              <div>
+                <div class="point-title">Pure-Node SNMPv2c &amp; SNMPv3 (USM)</div>
+                <div class="point-desc">Queries managed switches with HMAC-SHA-256/SHA-1 + AES-128-CFB, pulling LLDP, CDP, and BRIDGE-MIB port-to-MAC links automatically.</div>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>ARP · ICMP · mDNS · SSDP · SNMPv3 · LLDP · CDP</span>
+          </div>
+          <div class="swipe-cue">Next: 3D Walkthrough →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 5: 2D + 3D WALKTHROUGH -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">05 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Visual Topology</div>
+          <h2>From Interactive 2D Maps to a Walkable <span class="accent-text">3D Network.</span></h2>
+
+          <div class="media-frame">
+            <img
+              src="screenshots/walkthrough-3d.png"
+              alt="Three.js 3D interactive network walkthrough"
+              referrerpolicy="no-referrer"
+              onerror="this.parentElement.classList.add('is-fallback')"
+            />
+            <div class="media-fallback">
+              <strong style="color: #f8fafc; font-size: 22px">3D Network Walkthrough (Three.js)</strong>
+              <span>Place screenshots/walkthrough-3d.png alongside this file to preview</span>
+            </div>
+          </div>
+
+          <ul class="points compact">
+            <li>
+              <div class="point-num">01</div>
+              <div>
+                <div class="point-title">Flexible 2D Layouts &amp; Instant Imports</div>
+                <div class="point-desc">Switch between Force, Hierarchical, Radial, and Subnet Grid views—or import Nmap XML, traceroute, ARP tables, and CSV.</div>
+              </div>
+            </li>
+            <li>
+              <div class="point-num">02</div>
+              <div>
+                <div class="point-title">First-Person 3D Mode &amp; Portable Exports</div>
+                <div class="point-desc">Walk your racks and topology links in Three.js, then share maps as SVG, JSON, `.glb` 3D models, or standalone HTML.</div>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>2D Canvas</span>
+            <span>·</span>
+            <span>Three.js 3D Walkthrough</span>
+            <span>·</span>
+            <span>GLB &amp; HTML Export</span>
+          </div>
+          <div class="swipe-cue">Next: 30-Day Monitoring →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 6: 24/7 MONITORING & 30-DAY HISTORY -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">06 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Telemetry &amp; Alerting</div>
+          <h2>24/7 Background Daemon &amp; 30-Day Metrics History.</h2>
+
+          <div class="media-frame">
+            <img
+              src="screenshots/monitor-history.png"
+              alt="30-day bandwidth, latency, uptime, CPU and memory history view"
+              referrerpolicy="no-referrer"
+              onerror="this.parentElement.classList.add('is-fallback')"
+            />
+            <div class="media-fallback">
+              <strong style="color: #f8fafc; font-size: 22px">30-Day Metrics &amp; Uptime History</strong>
+              <span>Place screenshots/monitor-history.png alongside this file to preview</span>
+            </div>
+          </div>
+
+          <ul class="points compact">
+            <li>
+              <div class="point-num">01</div>
+              <div>
+                <div class="point-title">Always-On Server Polling</div>
+                <div class="point-desc">Tracks 64-bit IF-MIB Rx/Tx bandwidth, Avg/P95/Max latency, uptime %, and CPU/RAM even with every browser tab closed.</div>
+              </div>
+            </li>
+            <li>
+              <div class="point-num">02</div>
+              <div>
+                <div class="point-title">Multi-Channel Webhook Alerts</div>
+                <div class="point-desc">Sends anti-flap outage and recovery alerts to Discord, Slack, ntfy, or custom HTTPS webhooks with CSV data export.</div>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>24h 1-min samples</span>
+            <span>·</span>
+            <span>30d 15-min rollups</span>
+            <span>·</span>
+            <span>Discord · Slack · ntfy</span>
+          </div>
+          <div class="swipe-cue">Next: Live Capture →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 7: LIVE PACKET CAPTURE -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">07 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Real-Time Diagnostics</div>
+          <h2>Built-In Live NIC Packet Capture in Your Browser.</h2>
+          <p class="lead">
+            Troubleshoot DNS failures, TLS handshakes, ARP noise, or noisy hosts without SSHing in and juggling separate capture tools.
+          </p>
+
+          <div class="terminal-panel">
+            <div class="terminal-head">
+              <span>Live NIC Stream · interface: eth0 · batched SSE (200ms)</span>
+              <span>tcpdump · CAP_NET_RAW</span>
+            </div>
+            <div class="pkt-row">
+              <span>12:04:18.1</span>
+              <span class="pkt-proto">TLSv1.3</span>
+              <span>10.0.10.24:51842 → 10.0.10.1:443 · ClientHello</span>
+              <span class="pkt-ok">517 B</span>
+            </div>
+            <div class="pkt-row">
+              <span>12:04:18.2</span>
+              <span class="pkt-proto">DNS</span>
+              <span>10.0.10.19:49210 → 10.0.10.2:53 · A? nas.lan</span>
+              <span class="pkt-ok">74 B</span>
+            </div>
+            <div class="pkt-row">
+              <span>12:04:18.4</span>
+              <span class="pkt-proto">SNMPv3</span>
+              <span>10.0.10.5:41022 → 10.0.10.1:161 · GetBulkRequest</span>
+              <span class="pkt-ok">168 B</span>
+            </div>
+            <div class="pkt-row">
+              <span>12:04:18.6</span>
+              <span class="pkt-proto">ARP</span>
+              <span>10.0.10.1 → broadcast · Who has 10.0.10.42?</span>
+              <span class="pkt-ok">42 B</span>
+            </div>
+          </div>
+
+          <ul class="points compact">
+            <li>
+              <div class="point-num">01</div>
+              <div>
+                <div class="point-title">Safe, Scoped Capture Filters</div>
+                <div class="point-desc">Filter by validated interface, protocol preset, IPv4 host, or port—backed by single-use 30-second stream tickets and systemd ambient capabilities.</div>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>Zero Shell Injection</span>
+            <span>·</span>
+            <span>Backpressure-Safe SSE</span>
+            <span>·</span>
+            <span>Systemd Hardened</span>
+          </div>
+          <div class="swipe-cue">Next: Deploy in 2 Min →</div>
+        </footer>
+      </section>
+
+      <!-- SLIDE 8: CALL TO ACTION -->
+      <section class="slide">
+        <header class="slide-header">
+          <div class="brand-lockup">
+            <span>FyxOr NetMap</span>
+            <span class="ver">v2.6.3</span>
+          </div>
+          <div class="slide-meta">08 / 08</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="kicker">Get Started Today</div>
+          <h2>Deploy on Your LAN in <span class="accent-text">Two Minutes.</span></h2>
+          <p class="lead">
+            Community Edition is 100% open source under the MIT License—try it on your homelab server, mini-PC, or Docker host today.
+          </p>
+
+          <div class="cmd-stack">
+            <div class="cmd-block">
+              <div class="cmd-label">Option 1 · Docker Compose (Host Network + Live Capture)</div>
+              <div class="cmd-code">FYXOR_ADMIN_PASSWORD=your-secret docker compose up -d</div>
+            </div>
+            <div class="cmd-block">
+              <div class="cmd-label">Option 2 · Linux Server Installer (Systemd + Native HTTPS)</div>
+              <div class="cmd-code">./install-linux.sh --server --https</div>
+            </div>
+          </div>
+
+          <div class="cta-box">
+            <div class="cta-title">GitHub Repository &amp; Pre-Built Linux Releases in the Comments ↓</div>
+            <div class="cta-sub">
+              Star the repo if you find it useful—and drop a comment with the discovery protocol, integration, or monitoring feature you'd like to see next.
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-meta">
+            <span>FyxOr NetMap Community Edition</span>
+            <span>·</span>
+            <span>MIT License</span>
+            <span>·</span>
+            <span>v2.6.3</span>
+          </div>
+          <div class="swipe-cue">Repost to share with your network</div>
+        </footer>
+      </section>
+    </main>
+
+    <script>
+      document.getElementById('printBtn').addEventListener('click', function () {
+        window.print();
+      });
+    </script>
+  </body>
+</html>
