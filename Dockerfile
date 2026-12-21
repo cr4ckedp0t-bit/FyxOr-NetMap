@@ -1,5 +1,5 @@
-# Stage 1: Build client bundle and server.mjs on native runner architecture
-FROM --platform=$BUILDPLATFORM node:20-alpine AS builder
+# Stage 1: Build client bundle and server.mjs on native glibc runner architecture
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
@@ -10,7 +10,7 @@ COPY . .
 RUN npm run build
 
 # Stage 2: Minimal production runtime (linux/amd64 & linux/arm64)
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 ARG APP_VERSION=2.6.3
 
@@ -26,8 +26,10 @@ RUN apk add --no-cache iputils iproute2 tcpdump libcap \
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund --legacy-peer-deps && npm cache clean --force
+# dist/server.mjs only imports express & dotenv in production (pure JS, fast on arm64)
+RUN printf '{"name":"fyxor-netmap","type":"module","private":true}\n' > package.json \
+    && npm install --omit=dev --no-audit --no-fund express@^4.21.2 dotenv@^17.2.3 \
+    && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 
