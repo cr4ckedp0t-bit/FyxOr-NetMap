@@ -1,5 +1,7 @@
 services:
   fyxor-netmap:
+    # Uncomment to pull the pre-built multi-arch image instead of building locally:
+    # image: ghcr.io/cr4ckedp0t-bit/fyxor-netmap:latest
     build: .
     container_name: fyxor-netmap
     restart: unless-stopped

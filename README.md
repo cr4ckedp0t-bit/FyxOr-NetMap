@@ -4,6 +4,7 @@
 
 ![Version](https://img.shields.io/badge/version-2.6.3-06b6d4?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)
+[![Docker](https://img.shields.io/badge/docker-ghcr.io%20(amd64%20%7C%20arm64)-2496ed?style=flat-square&logo=docker&logoColor=white)](https://github.com/cr4ckedp0t-bit/FyxOr-NetMap/pkgs/container/fyxor-netmap)
 ![Node](https://img.shields.io/badge/node-%3E%3D18.19%20(runtime)%20%7C%20%3E%3D20.12%20(build)-339933?style=flat-square)
 ![TypeScript](https://img.shields.io/badge/TypeScript-React%20%2B%20Express%20%2B%20Three.js-3178c6?style=flat-square)
 
@@ -74,7 +75,7 @@ docker run -d \
   -e FYXOR_ALLOW_LOCAL_SCAN=1 \
   -e FYXOR_ADMIN_PASSWORD=change-me-strong-pass \
   -v fyxor_data:/data \
-  ghcr.io/<your-github-username>/fyxor-netmap:latest
+  ghcr.io/cr4ckedp0t-bit/fyxor-netmap:latest
 ```
 
 Or build and run locally with Docker Compose:
