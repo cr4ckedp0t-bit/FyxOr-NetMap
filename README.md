@@ -60,13 +60,30 @@ chmod +x install-linux.sh
 ./install-linux.sh --electron
 ```
 
-### Option 3: Docker / Docker Compose
+### Option 3: Docker / Docker Compose (`linux/amd64` & `linux/arm64`)
+
+Run the pre-built multi-arch image from GitHub Container Registry (works on x86_64 servers and Raspberry Pi / ARM64):
 
 ```bash
-docker compose up -d
+docker run -d \
+  --name fyxor-netmap \
+  --restart unless-stopped \
+  --network host \
+  --cap-add NET_RAW \
+  --cap-add NET_ADMIN \
+  -e FYXOR_ALLOW_LOCAL_SCAN=1 \
+  -e FYXOR_ADMIN_PASSWORD=change-me-strong-pass \
+  -v fyxor_data:/data \
+  ghcr.io/<your-github-username>/fyxor-netmap:latest
 ```
 
-> **Note:** `docker-compose.yml` uses `network_mode: host` so ARP, mDNS, SSDP, and SNMP discovery can reach your physical LAN. Persistent maps and 30-day metrics are stored in the `fyxor_data` volume (`/data`).
+Or build and run locally with Docker Compose:
+
+```bash
+FYXOR_ADMIN_PASSWORD=change-me-strong-pass docker compose up -d
+```
+
+> **Note:** `--network host` (`network_mode: host`) allows ARP, mDNS, SSDP, SNMP discovery, and live NIC capture to reach your physical LAN. Persistent maps and 30-day metrics are stored in the `fyxor_data` volume (`/data`).
 
 ### Option 4: Local Development
 

@@ -1,16 +1,23 @@
-# Stage 1: Build client bundle and server.mjs
-FROM node:20-alpine AS builder
+# Stage 1: Build client bundle and server.mjs on native runner architecture
+FROM --platform=$BUILDPLATFORM node:20-alpine AS builder
 
 WORKDIR /app
 
 COPY package.json ./
-RUN npm install
+RUN npm install --no-audit --no-fund --legacy-peer-deps
 
 COPY . .
 RUN npm run build
 
-# Stage 2: Minimal production runtime
+# Stage 2: Minimal production runtime (linux/amd64 & linux/arm64)
 FROM node:20-alpine AS runner
+
+ARG APP_VERSION=2.6.3
+
+LABEL org.opencontainers.image.title="FyxOr NetMap" \
+      org.opencontainers.image.description="Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 L2 discovery, 24/7 host monitor, 30-day metrics history, and live NIC packet capture." \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${APP_VERSION}"
 
 # Install lightweight network utilities used by LAN discovery & packet capture
 RUN apk add --no-cache iputils iproute2 tcpdump libcap \
@@ -20,7 +27,7 @@ RUN apk add --no-cache iputils iproute2 tcpdump libcap \
 WORKDIR /app
 
 COPY package.json ./
-RUN npm install --omit=dev && npm cache clean --force
+RUN npm install --omit=dev --no-audit --no-fund --legacy-peer-deps && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 
