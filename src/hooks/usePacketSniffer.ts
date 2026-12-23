@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LiveCaptureCapability,
   LiveCaptureFilterPreset,
+  NetworkNode,
   TopologyMap,
 } from '../types/network';
 import type { CapturedPacket, TrafficProfile, TrafficTimelineBucket } from '../types/packet';
@@ -48,6 +49,8 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
   const [liveHostFilter, setLiveHostFilter] = useState<string>('');
   const [livePortFilter, setLivePortFilter] = useState<string>('');
   const [liveStatusMessage, setLiveStatusMessage] = useState<string | null>(null);
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [displayFilter, setDisplayFilter] = useState<string>('');
   const [profile, setProfile] = useState<TrafficProfile>('normal');
   const [speedMultiplier, setSpeedMultiplier] = useState<1 | 3 | 8>(1);
   const [interfaceId, setInterfaceId] = useState<string>('eth0-all');
@@ -110,7 +113,8 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
   }, []);
 
   const appendBatch = useCallback(
-    (count: number) => {
+    (count: number, overrideFocusNodeId?: string | null) => {
+      const targetFocusId = overrideFocusNodeId !== undefined ? overrideFocusNodeId : focusNodeId;
       const nextPackets: CapturedPacket[] = [];
       for (let i = 0; i < count; i++) {
         nextPackets.push(
@@ -118,16 +122,17 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
             profile,
             interfaceSubnet: activeInterface?.subnet ?? null,
             interfaceId: activeInterface?.id ?? 'eth0-all',
+            focusNodeId: targetFocusId,
           })
         );
       }
       pushPackets(nextPackets);
     },
-    [activeInterface?.id, activeInterface?.subnet, activeMap, profile, pushPackets]
+    [activeInterface?.id, activeInterface?.subnet, activeMap, focusNodeId, profile, pushPackets]
   );
 
   // Probe live NIC capture capability when the Packets tab becomes active
-  const refreshLiveCapability = useCallback(async () => {
+  const refreshLiveCapability = useCallback(async (): Promise<LiveCaptureCapability | null> => {
     try {
       const res = await apiFetch('/api/packets/capabilities?refresh=1', { cache: 'no-store' });
       const contentType = res.headers.get('content-type') || '';
@@ -141,7 +146,7 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
               : cap.interfaces[0].name
           );
         }
-        return;
+        return cap;
       }
 
       let serverErr = '';
@@ -149,7 +154,7 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         serverErr = errBody.error ?? '';
       }
-      setLiveCapability({
+      const unavailableCap: LiveCaptureCapability = {
         available: false,
         binary: null,
         canCapture: false,
@@ -159,15 +164,19 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
             : serverErr ||
               `Server returned HTTP ${res.status} while checking packet capture capability (rebuild & restart the FyxOr server if recently updated).`,
         interfaces: [],
-      });
+      };
+      setLiveCapability(unavailableCap);
+      return unavailableCap;
     } catch {
-      setLiveCapability({
+      const offlineCap: LiveCaptureCapability = {
         available: false,
         binary: null,
         canCapture: false,
         reason: 'Unable to reach FyxOr NetMap backend to check packet capture capability. Verify the server is running.',
         interfaces: [],
-      });
+      };
+      setLiveCapability(offlineCap);
+      return offlineCap;
     }
   }, []);
 
@@ -183,6 +192,9 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
       mapIdRef.current = activeMap.id;
       ctxRef.current = createPacketContext();
       setInterfaceId('eth0-all');
+      setFocusNodeId(null);
+      setLiveHostFilter('');
+      setDisplayFilter('');
       if (captureSource === 'simulated') {
         setPackets([]);
         setTimeline([]);
@@ -389,6 +401,44 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
     [appendBatch, captureSource]
   );
 
+  const focusNodeForCapture = useCallback(
+    (node: NetworkNode | null) => {
+      userToggledRef.current = true;
+      if (!node) {
+        setFocusNodeId(null);
+        setLiveHostFilter('');
+        setDisplayFilter('');
+        return;
+      }
+
+      const filterExpr = node.ip ? `ip.addr == ${node.ip}` : `host == ${node.hostname}`;
+      setFocusNodeId(node.id);
+      setLiveHostFilter(node.ip || '');
+      setDisplayFilter(filterExpr);
+      ctxRef.current = createPacketContext();
+      setPackets([]);
+      setTimeline([]);
+      setLiveStatusMessage(null);
+
+      void (async () => {
+        const cap = liveCapability ?? (await refreshLiveCapability());
+        const useLive = Boolean(cap?.canCapture) && captureSource === 'live';
+        if (useLive) {
+          setCaptureSourceState('live');
+          setCapturing(true);
+          return;
+        }
+
+        // In cloud preview or when Live NIC capture is unavailable, stream simulated traffic for this node immediately
+        setCaptureSourceState('simulated');
+        initializedRef.current = true;
+        appendBatch(14, node.id);
+        setCapturing(true);
+      })();
+    },
+    [appendBatch, captureSource, liveCapability, refreshLiveCapability]
+  );
+
   return {
     packets,
     timeline,
@@ -400,6 +450,8 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
     liveHostFilter,
     livePortFilter,
     liveStatusMessage,
+    focusNodeId,
+    displayFilter,
     profile,
     speedMultiplier,
     interfaceId: activeInterface?.id ?? 'eth0-all',
@@ -409,6 +461,8 @@ export function usePacketSniffer({ activeMap, isPacketsViewActive }: UsePacketSn
     setLivePreset,
     setLiveHostFilter,
     setLivePortFilter,
+    setDisplayFilter,
+    focusNodeForCapture,
     refreshLiveCapability,
     setProfile,
     setSpeedMultiplier,

@@ -522,7 +522,7 @@ SVCEOF
     exit 1
   fi
 
-  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.6.3")
+  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.7.0")
   LIVE_AUTH=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(d.authRequired?'ENABLED':'DISABLED');" 2>/dev/null || echo "UNKNOWN")
   TCPDUMP_STATUS="not installed (run: sudo apt-get install -y tcpdump)"
   if command -v tcpdump >/dev/null 2>&1; then
@@ -540,7 +540,7 @@ SVCEOF
   fi
 else
   echo ""
-  echo "FyxOr NetMap v2.6.3 installed successfully!"
+  echo "FyxOr NetMap v2.7.0 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then

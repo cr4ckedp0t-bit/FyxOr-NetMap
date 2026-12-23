@@ -2,6 +2,19 @@
 
 All notable changes to **FyxOr NetMap** are documented in this file.
 
+## [2.7.0] - 2026-12-22
+
+### Added
+- **2D Blueprint & Radial Default View**: Set **2D Blueprint** (pure-black schematic drafting canvas) with **Radial** layout as the default topology experience across presets, new maps, and imports, with instant switching to **2D Circuit**, Hierarchy, Force, and Subnets.
+- **100-Node Topology Scaling & Navigation**: Added a 100-Node Enterprise Campus preset, collapsible subnet clusters with aggregated trunk badges, semantic overview LOD at low zoom, Zone Quick-Focus bar, interactive Mini-Map radar, and one-click `Down (n)` fault cycling in both 2D and 3D views.
+- **3D Layer Stack & Fault Beacons**: Added the 4-tier glass **3D Layer Stack** view alongside **3D Campus Walk**, complete with tier spotlighting, unified Flyover/Walk movement (`WASD`/Arrows, `R`/`F` or `Space`/`C` vertical, `Q`/`E` turn, `Shift` fast), and synchronized flashing red down-host cages, borders, and beacons.
+- **One-Click Per-Node Packet Capture**: Launch a host-scoped packet capture directly from any node in the 2D or 3D Host Inspector, or pick any mapped host from the **Target Host** selector in the **Packets** view (automatically applies BPF `host <ip>` for Live NIC and neighbor-anchored traffic for Simulated mode).
+
+### Improved
+- **Streamlined Top Navigation**: Consolidated top-bar navigation into three clean dropdown menus (**Topology**, **Monitor**, **Inventory**) with active status and alert indicators.
+- **UI & Accessibility Polish**: Added `Escape` and backdrop dismissal + ARIA dialog roles to modals, search clear buttons and empty-filter states in Topology and Inventory, keyboard Enter support for adding host ports, dynamic versioned self-host package links, and consistent dark-theme neutral surfaces and focus rings.
+- **3D Dock Interaction Fix**: Resolved map selector dropdown clipping and pointer-up click hijacking over the WebGL canvas.
+
 ## [2.6.3] - 2026-12-20
 
 ### Performance

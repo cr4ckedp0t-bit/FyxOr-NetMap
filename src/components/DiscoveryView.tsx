@@ -1068,7 +1068,7 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.5.0', 'fyxor-netmap-linux.tar.gz')}
+                        onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.7.0', 'fyxor-netmap-linux-v2.7.0.tar.gz')}
                         className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />

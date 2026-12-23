@@ -2,7 +2,7 @@
 
 **Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 Layer-2 discovery tool, 24/7 host monitor, 30-day metrics historian, and live NIC packet analyzer.**
 
-![Version](https://img.shields.io/badge/version-2.6.3-06b6d4?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.7.0-06b6d4?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io%20(amd64%20%7C%20arm64)-2496ed?style=flat-square&logo=docker&logoColor=white)](https://github.com/cr4ckedp0t-bit/FyxOr-NetMap/pkgs/container/fyxor-netmap)
 ![Node](https://img.shields.io/badge/node-%3E%3D18.19%20(runtime)%20%7C%20%3E%3D20.12%20(build)-339933?style=flat-square)
@@ -28,14 +28,14 @@ FyxOr NetMap is built to stay slim, fast, and single-runtime: no Postgres, no In
 
 ## Key Features
 
-- **Interactive 2D Topology Canvas**: Force-directed, hierarchical, radial, and subnet-grid layouts, shortest-path tracing, inline host/link inspection, VLAN & role filtering, and dual light/dark themes.
-- **3D Network Walkthrough & `.glb` Export**: Explore your discovered infrastructure in an interactive Three.js 3D environment and export models directly to `.glb` (glTF binary).
+- **Interactive 2D Blueprint & Circuit Canvas**: Defaults to a high-contrast **2D Blueprint** schematic in **Radial** layout (plus **2D Circuit**, Hierarchical, Force, and Subnet-Grid views) with collapsible subnet clustering, interactive Mini-Map radar, Zone Quick-Focus, flashing down-host alerts with one-click jump, shortest-path tracing, and dual dark/light themes.
+- **3D Campus Walk & 3D Layer Stack (Three.js)**: Switch between a walkable **3D Campus** floor and a **4-Tier Glass Layer Stack** (Edge, Core, Compute, Access) with tier spotlighting, full Flyover/Walk navigation (`WASD`/Arrows, `R`/`F` vertical, `Q`/`E` turn), synchronized flashing down-host beacons with one-click jump, inline Host Inspector, and standalone `.glb` / walkable `.html` export.
 - **Zero-Agent LAN Discovery**: Combines ARP neighbor tables, ICMP ping sweeps, SSDP/UPnP, mDNS/Bonjour, Avahi, TCP port scanning (up to full 65,535 range), and OUI vendor fingerprinting to discover workstations, servers, phones, IoT devices, and Smart TVs.
 - **SNMPv2c & SNMPv3 (USM) Layer-2 Discovery**: Pure-Node RFC 3414 / RFC 7860 / RFC 3826 implementation (`noAuthNoPriv`, `authNoPriv`, `authPriv` with HMAC-SHA-256/SHA-1/MD5 + AES-128-CFB) to map `IF-MIB` switch interfaces, **LLDP** & **CDP** neighbor links, and `BRIDGE-MIB` MAC-to-port forwarding tables.
 - **24/7 Background Monitor Daemon & Webhooks**: Continuous server-side TCP/HTTP/HTTPS monitoring with anti-flap cooldowns and outbound alerts to **Discord**, **Slack**, **ntfy**, or custom JSON webhooks.
 - **30-Day Historical Metrics**: Disk-backed rolling time-series store (`24h` 1-minute resolution + `30d` 15-minute rollups) graphing **Interface Bandwidth (64-bit Rx/Tx Mbps)**, **Latency (Avg / P95 / Max)**, **Uptime %**, and **CPU & Memory Utilization (%)** with per-interface breakdowns and CSV export.
-- **Live NIC Packet Capture**: Real-time `tcpdump` SSE stream with protocol presets, IPv4/port filters, packet drill-down, and traffic timeline—running safely without running the Node server as root via Linux `setcap`.
-- **Import & Export**: Import `nmap` XML/greppable scans, Cisco/network CLI dumps, or JSON topologies; export JSON, SVG, PNG, CSV, or `.glb`.
+- **Per-Node & Live NIC Packet Capture**: Launch a scoped packet capture directly from any host in the 2D/3D Host Inspector or switch targets in the **Packets** view. Supports real-time `tcpdump` SSE capture (with BPF `host <ip>` scoping, protocol presets, packet drill-down, and traffic timeline) running safely without root via Linux `setcap`, plus an interactive topology-aware simulator.
+- **Import & Export**: Import `nmap` XML/greppable scans, Cisco/network CLI dumps, or JSON topologies; export JSON, SVG, Markdown inventory, standalone walkable 3D HTML, or `.glb`.
 
 ---
 

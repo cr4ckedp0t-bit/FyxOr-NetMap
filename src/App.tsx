@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PRESET_TOPOLOGIES } from './data/presets';
+import { ENTERPRISE_100_PRESET, PRESET_TOPOLOGIES } from './data/presets';
 import type {
   AlertChannel,
   BackgroundMonitorConfig,
@@ -15,8 +15,9 @@ import type {
 } from './types/network';
 import { applyTopologyLayout, resolveChipOverlaps } from './utils/layouts';
 import { TopBar, type WorkspaceView } from './components/TopBar';
-import { TopologyCanvas } from './components/TopologyCanvas';
+import { TopologyCanvas, type PresentationStyle } from './components/TopologyCanvas';
 import { HostInspector } from './components/HostInspector';
+import type { ThreeSceneMode } from './three/buildTopologyWorld';
 
 const Walkthrough3DView = lazy(() =>
   import('./components/Walkthrough3DView').then((mod) => ({ default: mod.Walkthrough3DView }))
@@ -47,6 +48,20 @@ import { apiFetch, onUnauthorized, setAuthToken } from './utils/authClient';
 const STORAGE_KEY = 'fyxor_netmap_workspace_v2';
 const LEGACY_STORAGE_KEY = 'fyxor_netmap_workspace_v1';
 const THEME_KEY = 'fyxor_netmap_theme';
+const SEEDED_100_KEY = 'fyxor_seeded_enterprise_100_v1';
+const DEFAULT_RADIAL_KEY = 'fyxor_default_radial_v1';
+
+function applyRadialDefaultToMaps(list: TopologyMap[]): TopologyMap[] {
+  return list.map((m) =>
+    m.layoutMode === 'radial'
+      ? m
+      : {
+          ...m,
+          layoutMode: 'radial',
+          nodes: m.nodes.length > 0 ? applyTopologyLayout(m.nodes, m.links, 'radial') : m.nodes,
+        }
+  );
+}
 
 function sanitizeStoredMaps(rawList: unknown): TopologyMap[] {
   if (!Array.isArray(rawList)) return [];
@@ -64,50 +79,124 @@ function sanitizeStoredMaps(rawList: unknown): TopologyMap[] {
     const layoutMode =
       typeof item.layoutMode === 'string' && validLayouts.has(item.layoutMode as LayoutMode)
         ? (item.layoutMode as LayoutMode)
-        : 'hierarchical';
+        : 'radial';
+    let finalNodes = sanitizedGraph.nodes;
+    if (id === ENTERPRISE_100_PRESET.id && finalNodes.length >= 40) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      for (const n of finalNodes) {
+        if (n.x < minX) minX = n.x;
+        if (n.x > maxX) maxX = n.x;
+      }
+      if (maxX - minX > 4500) {
+        finalNodes = applyTopologyLayout(finalNodes, sanitizedGraph.links, layoutMode);
+      }
+    }
     out.push({
       id,
       name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 120) : 'Saved Topology',
       description: typeof item.description === 'string' ? item.description.slice(0, 300) : '',
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt.slice(0, 48) : new Date().toISOString(),
       layoutMode,
-      nodes: sanitizedGraph.nodes,
+      nodes: finalNodes,
       links: sanitizedGraph.links,
     });
   }
   return out;
 }
 
-function loadInitialMaps(): TopologyMap[] {
+function loadInitialWorkspace(): {
+  maps: TopologyMap[];
+  initialActiveMapId: string;
+  seeded100Now: boolean;
+  migratedRadialNow: boolean;
+} {
+  const alreadySeeded100 = (() => {
+    try {
+      return localStorage.getItem(SEEDED_100_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })();
+
+  const alreadyMigratedRadial = (() => {
+    try {
+      return localStorage.getItem(DEFAULT_RADIAL_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })();
+
+  let loaded: TopologyMap[] = PRESET_TOPOLOGIES;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = sanitizeStoredMaps(JSON.parse(raw));
-      if (parsed.length > 0) return parsed;
-    }
-    const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (legacyRaw) {
-      const parsed = sanitizeStoredMaps(JSON.parse(legacyRaw));
-      if (parsed.length > 0) {
-        const presetIds = new Set(PRESET_TOPOLOGIES.map((p) => p.id));
-        const customMaps = parsed.filter((m) => !presetIds.has(m.id));
-        return [...PRESET_TOPOLOGIES, ...customMaps];
+      if (parsed.length > 0) loaded = parsed;
+    } else {
+      const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (legacyRaw) {
+        const parsed = sanitizeStoredMaps(JSON.parse(legacyRaw));
+        if (parsed.length > 0) {
+          const presetIds = new Set(PRESET_TOPOLOGIES.map((p) => p.id));
+          const customMaps = parsed.filter((m) => !presetIds.has(m.id));
+          loaded = [...PRESET_TOPOLOGIES, ...customMaps];
+        }
       }
     }
   } catch {
-    // fallback to presets
+    loaded = PRESET_TOPOLOGIES;
   }
-  return PRESET_TOPOLOGIES;
+
+  let seeded100Now = false;
+  if (!alreadySeeded100) {
+    if (!loaded.some((m) => m.id === ENTERPRISE_100_PRESET.id)) {
+      loaded = [loaded[0], ENTERPRISE_100_PRESET, ...loaded.slice(1)].filter(Boolean);
+    }
+    seeded100Now = true;
+    try {
+      localStorage.setItem(SEEDED_100_KEY, '1');
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  let migratedRadialNow = false;
+  if (!alreadyMigratedRadial) {
+    loaded = applyRadialDefaultToMaps(loaded);
+    migratedRadialNow = true;
+    try {
+      localStorage.setItem(DEFAULT_RADIAL_KEY, '1');
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  return {
+    maps: loaded,
+    initialActiveMapId: seeded100Now ? ENTERPRISE_100_PRESET.id : loaded[0].id,
+    seeded100Now,
+    migratedRadialNow,
+  };
 }
 
 export default function App() {
-  const initialMapsRef = useRef<TopologyMap[] | null>(null);
-  if (initialMapsRef.current === null) {
-    initialMapsRef.current = loadInitialMaps();
+  const initialWorkspaceRef = useRef<{
+    maps: TopologyMap[];
+    initialActiveMapId: string;
+    seeded100Now: boolean;
+    migratedRadialNow: boolean;
+  } | null>(null);
+  if (initialWorkspaceRef.current === null) {
+    initialWorkspaceRef.current = loadInitialWorkspace();
   }
-  const [maps, setMaps] = useState<TopologyMap[]>(() => initialMapsRef.current ?? PRESET_TOPOLOGIES);
-  const [activeMapId, setActiveMapId] = useState<string>(() => (initialMapsRef.current ?? PRESET_TOPOLOGIES)[0].id);
+  const [maps, setMaps] = useState<TopologyMap[]>(() => initialWorkspaceRef.current?.maps ?? PRESET_TOPOLOGIES);
+  const [activeMapId, setActiveMapId] = useState<string>(
+    () => initialWorkspaceRef.current?.initialActiveMapId ?? PRESET_TOPOLOGIES[0].id
+  );
   const [activeView, setActiveView] = useState<WorkspaceView>('topology');
+  const [topologyPresentation, setTopologyPresentation] = useState<PresentationStyle>('blueprint');
+  const [threeSceneMode, setThreeSceneMode] = useState<ThreeSceneMode>('floor');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
   const [walkthroughInspectorOpen, setWalkthroughInspectorOpen] = useState(false);
@@ -220,8 +309,17 @@ export default function App() {
 
       const serverMaps = sanitizeStoredMaps(data.maps);
       if (serverMaps.length > 0) {
-        setMaps(serverMaps);
-        if (data.activeMapId && serverMaps.some((m) => m.id === data.activeMapId)) {
+        const seededNow = Boolean(initialWorkspaceRef.current?.seeded100Now);
+        const migratedRadial = Boolean(initialWorkspaceRef.current?.migratedRadialNow);
+        const withSeeded =
+          seededNow && !serverMaps.some((m) => m.id === ENTERPRISE_100_PRESET.id)
+            ? [serverMaps[0], ENTERPRISE_100_PRESET, ...serverMaps.slice(1)]
+            : serverMaps;
+        const mergedMaps = migratedRadial ? applyRadialDefaultToMaps(withSeeded) : withSeeded;
+        setMaps(mergedMaps);
+        if (seededNow) {
+          setActiveMapId(ENTERPRISE_100_PRESET.id);
+        } else if (data.activeMapId && mergedMaps.some((m) => m.id === data.activeMapId)) {
           setActiveMapId(data.activeMapId);
         }
       }
@@ -515,7 +613,7 @@ export default function App() {
       name: `Custom Map ${maps.length + 1}`,
       description: 'User-created network topology.',
       updatedAt: new Date().toISOString(),
-      layoutMode: 'hierarchical',
+      layoutMode: 'radial',
       nodes: [],
       links: [],
     };
@@ -584,13 +682,13 @@ export default function App() {
           `Imported ${COMMUNITY_MAX_NODES} of ${nodes.length} hosts (Community Edition limit is ${COMMUNITY_MAX_NODES} nodes per map). NetMap ENT supports 5,000+ nodes across distributed collectors.`
         );
       }
-      const laidOutNodes = applyTopologyLayout(cappedNodes, cappedLinks, 'hierarchical');
+      const laidOutNodes = applyTopologyLayout(cappedNodes, cappedLinks, 'radial');
       const newMap: TopologyMap = {
         id: `map-${Date.now()}`,
         name: mapTitle || `Discovered Map ${maps.length + 1}`,
         description: 'Generated from network discovery or scan import.',
         updatedAt: new Date().toISOString(),
-        layoutMode: 'hierarchical',
+        layoutMode: 'radial',
         nodes: laidOutNodes,
         links: cappedLinks,
       };
@@ -610,7 +708,7 @@ export default function App() {
           `Merged ${acceptedNodes.length} of ${nodes.length} hosts to stay within the ${COMMUNITY_MAX_NODES}-node Community Edition limit.`
         );
       }
-      const laidOutNodes = applyTopologyLayout(acceptedNodes, links, 'hierarchical');
+      const laidOutNodes = applyTopologyLayout(acceptedNodes, links, 'radial');
       updateActiveMap((m) => {
         const mergedNodes = [...m.nodes, ...laidOutNodes].slice(0, COMMUNITY_MAX_NODES);
         const allowedIds = new Set(mergedNodes.map((n) => n.id));
@@ -699,7 +797,17 @@ export default function App() {
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-slate-50 dark:bg-black text-slate-900 dark:text-zinc-100">
       <TopBar
         activeView={activeView}
+        topologyPresentation={topologyPresentation}
+        threeSceneMode={threeSceneMode}
         onSelectView={setActiveView}
+        onSelectTopology2D={(style) => {
+          setTopologyPresentation(style);
+          setActiveView('topology');
+        }}
+        onSelectTopology3D={(mode) => {
+          setThreeSceneMode(mode);
+          setActiveView('walkthrough');
+        }}
         onOpenExport={() => setShowExport(true)}
         monitoringEnabled={monitor.config.enabled}
         monitorIssueCount={monitorIssueCount}
@@ -752,6 +860,8 @@ export default function App() {
                 setTracedNodeIds([]);
                 setTracedLinkIds([]);
               }}
+              presentationStyle={topologyPresentation}
+              onChangePresentationStyle={setTopologyPresentation}
             />
 
             {(selectedNode || selectedLink) && (
@@ -772,6 +882,10 @@ export default function App() {
                 onUpdateLink={handleUpdateLink}
                 onDeleteLink={handleDeleteLink}
                 onTracePathToNode={handleTracePath}
+                onCapturePacketsForNode={(targetNode) => {
+                  packetSniffer.focusNodeForCapture(targetNode);
+                  setActiveView('packets');
+                }}
                 onSelectNode={(id) => {
                   setSelectedLinkId(null);
                   setSelectedNodeId(id);
@@ -813,6 +927,8 @@ export default function App() {
                 onToggleInspector={(open) => {
                   setWalkthroughInspectorOpen((prev) => (typeof open === 'boolean' ? open : !prev));
                 }}
+                sceneMode={threeSceneMode}
+                onChangeSceneMode={setThreeSceneMode}
               />
             </Suspense>
 
@@ -836,6 +952,11 @@ export default function App() {
                 onTracePathToNode={(id) => {
                   handleTracePath(id);
                   setActiveView('topology');
+                }}
+                onCapturePacketsForNode={(targetNode) => {
+                  packetSniffer.focusNodeForCapture(targetNode);
+                  setWalkthroughInspectorOpen(false);
+                  setActiveView('packets');
                 }}
                 onSelectNode={(id) => {
                   setSelectedLinkId(null);
@@ -910,6 +1031,8 @@ export default function App() {
               liveHostFilter={packetSniffer.liveHostFilter}
               livePortFilter={packetSniffer.livePortFilter}
               liveStatusMessage={packetSniffer.liveStatusMessage}
+              focusNodeId={packetSniffer.focusNodeId}
+              displayFilter={packetSniffer.displayFilter}
               profile={packetSniffer.profile}
               speedMultiplier={packetSniffer.speedMultiplier}
               interfaceId={packetSniffer.interfaceId}
@@ -919,6 +1042,8 @@ export default function App() {
               onChangeLivePreset={packetSniffer.setLivePreset}
               onChangeLiveHostFilter={packetSniffer.setLiveHostFilter}
               onChangeLivePortFilter={packetSniffer.setLivePortFilter}
+              onChangeDisplayFilter={packetSniffer.setDisplayFilter}
+              onFocusNodeForCapture={packetSniffer.focusNodeForCapture}
               onRefreshLiveCapability={() => void packetSniffer.refreshLiveCapability()}
               onChangeProfile={packetSniffer.setProfile}
               onChangeSpeed={packetSniffer.setSpeedMultiplier}

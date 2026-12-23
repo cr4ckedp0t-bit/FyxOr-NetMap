@@ -11,9 +11,12 @@ export interface Device3DAssembly {
   group: THREE.Group;
   colliderRadius: number;
   height: number;
+  isDown: boolean;
   accentRing: THREE.Mesh;
   signMesh: THREE.Mesh;
   beaconMesh?: THREE.Object3D;
+  statusMat: THREE.MeshStandardMaterial;
+  downAlertMats: Array<THREE.MeshBasicMaterial | THREE.LineBasicMaterial>;
   dispose: () => void;
 }
 
@@ -62,14 +65,15 @@ export function buildDeviceAssembly(
     return t;
   };
 
+  const isDown = node.status === 'down';
   const roleStyle = ROLE_CHIP_STYLES[node.role];
-  const statusStroke = STATUS_META[node.status].strokeColor;
+  const statusStroke = isDown ? '#ff2a43' : STATUS_META[node.status].strokeColor;
 
   const accentMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: roleStyle.accentHex,
-      emissive: roleStyle.pinHex,
-      emissiveIntensity: node.status === 'down' ? 0.25 : 0.85,
+      color: isDown ? '#ff2a43' : roleStyle.accentHex,
+      emissive: isDown ? '#dc2626' : roleStyle.pinHex,
+      emissiveIntensity: isDown ? 0.65 : 0.85,
       roughness: 0.25,
       metalness: 0.15,
     })
@@ -79,7 +83,7 @@ export function buildDeviceAssembly(
     new THREE.MeshStandardMaterial({
       color: statusStroke,
       emissive: statusStroke,
-      emissiveIntensity: node.status === 'down' ? 0.6 : 1.0,
+      emissiveIntensity: isDown ? 1.8 : 1.0,
       roughness: 0.22,
       metalness: 0.1,
     })
@@ -101,13 +105,13 @@ export function buildDeviceAssembly(
 
   // Floor status selection ring (y = 0.035)
   const accentRing = new THREE.Mesh(
-    trackGeo(new THREE.RingGeometry(1.18, 1.32, 36)),
+    trackGeo(new THREE.RingGeometry(isDown ? 1.12 : 1.18, isDown ? 1.44 : 1.32, 36)),
     trackMat(
       new THREE.MeshBasicMaterial({
         color: statusStroke,
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: 0.65,
+        opacity: isDown ? 0.95 : 0.65,
       })
     )
   );
@@ -501,6 +505,76 @@ export function buildDeviceAssembly(
   mast.position.set(0, modelHeight + 0.16, 0);
   group.add(mast);
 
+  const downAlertMats: Array<THREE.MeshBasicMaterial | THREE.LineBasicMaterial> = [];
+
+  if (isDown) {
+    // 1. Flashing red architectural frame around the overhead nameplate (billboards with signMesh)
+    const signFrameMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: '#ff2a43',
+        transparent: true,
+        opacity: 0.96,
+        side: THREE.DoubleSide,
+      })
+    );
+    downAlertMats.push(signFrameMat);
+
+    const borderThick = 0.075;
+    const frameW = 2.58;
+    const frameH = 1.34;
+    const hBarGeo = trackGeo(new THREE.BoxGeometry(frameW, borderThick, 0.035));
+    const vBarGeo = trackGeo(new THREE.BoxGeometry(borderThick, frameH - borderThick * 2, 0.035));
+
+    const topBar = new THREE.Mesh(hBarGeo, signFrameMat);
+    topBar.position.set(0, frameH / 2 - borderThick / 2, 0);
+    const botBar = new THREE.Mesh(hBarGeo, signFrameMat);
+    botBar.position.set(0, -frameH / 2 + borderThick / 2, 0);
+    const leftBar = new THREE.Mesh(vBarGeo, signFrameMat);
+    leftBar.position.set(-frameW / 2 + borderThick / 2, 0, 0);
+    const rightBar = new THREE.Mesh(vBarGeo, signFrameMat);
+    rightBar.position.set(frameW / 2 - borderThick / 2, 0, 0);
+    signMesh.add(topBar, botBar, leftBar, rightBar);
+
+    // 2. Flashing red 3D wireframe alarm frame enclosing the downed hardware chassis
+    const cageSpan = Math.max(1.75, colliderRadius * 1.85);
+    const cageH = modelHeight + 0.16;
+    const cageLineMat = trackMat(
+      new THREE.LineBasicMaterial({
+        color: '#ff2a43',
+        transparent: true,
+        opacity: 0.95,
+      })
+    );
+    downAlertMats.push(cageLineMat);
+    const cageBoxGeo = new THREE.BoxGeometry(cageSpan, cageH, cageSpan);
+    const cageEdges = trackGeo(new THREE.EdgesGeometry(cageBoxGeo));
+    cageBoxGeo.dispose();
+    const cageWire = new THREE.LineSegments(cageEdges, cageLineMat);
+    cageWire.position.y = cageH / 2 + 0.04;
+    group.add(cageWire);
+
+    // 3. Bright red plinth alarm collar framing the device base
+    const collarBarMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: '#ff2a43',
+        transparent: true,
+        opacity: 0.92,
+      })
+    );
+    downAlertMats.push(collarBarMat);
+    const baseEdgeGeo = trackGeo(new THREE.BoxGeometry(cageSpan + 0.06, 0.08, 0.08));
+    const baseSideGeo = trackGeo(new THREE.BoxGeometry(0.08, 0.08, cageSpan + 0.06));
+    const fBase = new THREE.Mesh(baseEdgeGeo, collarBarMat);
+    fBase.position.set(0, 0.08, cageSpan / 2);
+    const bBase = new THREE.Mesh(baseEdgeGeo, collarBarMat);
+    bBase.position.set(0, 0.08, -cageSpan / 2);
+    const lBase = new THREE.Mesh(baseSideGeo, collarBarMat);
+    lBase.position.set(-cageSpan / 2, 0.08, 0);
+    const rBase = new THREE.Mesh(baseSideGeo, collarBarMat);
+    rBase.position.set(cageSpan / 2, 0.08, 0);
+    group.add(fBase, bBase, lBase, rBase);
+  }
+
   tagInteractive(hardware, node.id);
   signMesh.userData.nodeId = node.id;
   accentRing.userData.nodeId = node.id;
@@ -509,9 +583,12 @@ export function buildDeviceAssembly(
     group,
     colliderRadius,
     height: modelHeight,
+    isDown,
     accentRing,
     signMesh,
     beaconMesh,
+    statusMat,
+    downAlertMats,
     dispose: () => {
       disposableGeos.forEach((g) => g.dispose());
       disposableMats.forEach((m) => m.dispose());

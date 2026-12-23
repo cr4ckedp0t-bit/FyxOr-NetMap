@@ -2580,7 +2580,7 @@ async function createServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.6.3',
+      version: '2.7.0',
       edition: COMMUNITY_EDITION_LIMITS.edition,
       limits: COMMUNITY_EDITION_LIMITS,
       pollerMode: discoveryPoller.mode,
@@ -4129,7 +4129,7 @@ export class ErrorOverlay extends BaseHTMLElement {}
     const proto = tlsEnabled ? 'https' : 'http';
     const lanScan = isEnvTruthy(process.env.FYXOR_ALLOW_LOCAL_SCAN) ? 'enabled' : 'loopback-only';
     console.log(
-      `FyxOr NetMap v2.6.3 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
+      `FyxOr NetMap v2.7.0 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
     );
     const isLoopbackBind = BIND_HOST === '127.0.0.1' || BIND_HOST === '::1' || BIND_HOST === 'localhost';
     if (!isCloudRuntime() && !isLoopbackBind && !ADMIN_AUTH_ENABLED) {

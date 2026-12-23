@@ -12,7 +12,7 @@ RUN npm run build
 # Stage 2: Minimal production runtime (linux/amd64 & linux/arm64)
 FROM node:22-alpine AS runner
 
-ARG APP_VERSION=2.6.3
+ARG APP_VERSION=2.7.0
 
 LABEL org.opencontainers.image.title="FyxOr NetMap" \
       org.opencontainers.image.description="Self-hosted interactive 2D/3D network topology mapper, zero-agent LAN & SNMPv3 L2 discovery, 24/7 host monitor, 30-day metrics history, and live NIC packet capture." \

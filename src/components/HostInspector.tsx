@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, Plus, Route, Trash2, X } from 'lucide-react';
+import { Activity, Plus, Radio, Route, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../utils/authClient';
 import type {
   CapabilitiesResponse,
@@ -35,6 +35,7 @@ interface HostInspectorProps {
   onUpdateLink: (link: NetworkLink) => void;
   onDeleteLink: (linkId: string) => void;
   onTracePathToNode: (nodeId: string) => void;
+  onCapturePacketsForNode?: (node: NetworkNode) => void;
   onSelectNode: (nodeId: string) => void;
 }
 
@@ -59,6 +60,7 @@ export function HostInspector({
   onUpdateLink,
   onDeleteLink,
   onTracePathToNode,
+  onCapturePacketsForNode,
   onSelectNode,
 }: HostInspectorProps) {
   const [probing, setProbing] = useState(false);
@@ -445,10 +447,21 @@ export function HostInspector({
             Trace Path
           </button>
         </div>
+
+        {onCapturePacketsForNode && (
+          <button
+            type="button"
+            onClick={() => onCapturePacketsForNode(node)}
+            className="w-full h-9 px-3 rounded-lg border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Radio className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Capture Packets ({node.ip || node.hostname})</span>
+          </button>
+        )}
       </div>
 
       {probeNotice && (
-        <div className="px-5 py-2.5 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-neutral-800 text-xs text-slate-600 dark:text-slate-300">
+        <div className="px-5 py-2.5 bg-slate-50 dark:bg-neutral-900 border-b border-slate-200 dark:border-neutral-800 text-xs text-slate-600 dark:text-zinc-300">
           {probeNotice}
         </div>
       )}
@@ -727,7 +740,7 @@ export function HostInspector({
                       <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-zinc-100 shrink-0">
                         {svc.port}/{svc.protocol}
                       </span>
-                      <span className="text-slate-600 dark:text-slate-300 truncate">
+                      <span className="text-slate-600 dark:text-zinc-300 truncate">
                         {svc.service}
                         {svc.version ? ` · ${svc.version}` : ''}
                       </span>
@@ -836,12 +849,18 @@ export function HostInspector({
             placeholder="Port"
             value={newPort}
             onChange={(e) => setNewPort(e.target.value)}
-            className="w-16 h-8 px-2 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-xs"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleAddService();
+              }
+            }}
+            className="w-16 h-8 px-2 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 font-mono text-xs text-slate-900 dark:text-zinc-100"
           />
           <select
             value={newProtocol}
             onChange={(e) => setNewProtocol(e.target.value as 'tcp' | 'udp')}
-            className="w-16 h-8 px-1.5 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+            className="w-16 h-8 px-1.5 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs text-slate-900 dark:text-zinc-100"
           >
             <option value="tcp">tcp</option>
             <option value="udp">udp</option>
@@ -851,13 +870,19 @@ export function HostInspector({
             placeholder="Service (e.g. ssh)"
             value={newService}
             onChange={(e) => setNewService(e.target.value)}
-            className="flex-1 min-w-0 h-8 px-2 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleAddService();
+              }
+            }}
+            className="flex-1 min-w-0 h-8 px-2 rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs text-slate-900 dark:text-zinc-100"
           />
           <button
             type="button"
             onClick={handleAddService}
             aria-label="Add service port"
-            className="h-8 px-2.5 rounded bg-slate-900 dark:bg-slate-700 text-white hover:bg-slate-800 text-xs flex items-center cursor-pointer"
+            className="h-8 px-2.5 rounded bg-slate-900 dark:bg-neutral-800 text-white hover:bg-slate-800 dark:hover:bg-neutral-700 text-xs flex items-center cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
@@ -874,7 +899,7 @@ export function HostInspector({
             Isolated host. Use Connect in the toolbar to link this node.
           </p>
         ) : (
-          <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-neutral-800 rounded-lg">
+          <ul className="divide-y divide-slate-200 dark:divide-neutral-800 border border-slate-200 dark:border-neutral-800 rounded-lg">
             {connectedLinks.map((l) => {
               const peerId = l.source === node.id ? l.target : l.source;
               const peer = allNodes.find((n) => n.id === peerId);

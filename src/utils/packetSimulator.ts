@@ -195,6 +195,7 @@ export function generateSimulatedPacket(
     profile: TrafficProfile;
     interfaceSubnet: string | null;
     interfaceId: string;
+    focusNodeId?: string | null;
   }
 ): CapturedPacket {
   const poolNodes =
@@ -203,12 +204,34 @@ export function generateSimulatedPacket(
       : map.nodes;
   const activeNodes = poolNodes.length >= 2 ? poolNodes : map.nodes.length >= 2 ? map.nodes : fallbackNodes();
 
+  const allNodeById = new Map(map.nodes.map((n) => [n.id, n]));
   const nodeById = new Map(activeNodes.map((n) => [n.id, n]));
   const matchingLinks = map.links.filter((l) => nodeById.has(l.source) && nodeById.has(l.target));
 
+  const focusedNode = options.focusNodeId ? allNodeById.get(options.focusNodeId) ?? null : null;
+
   let srcNode: NetworkNode;
   let dstNode: NetworkNode;
-  if (matchingLinks.length > 0 && Math.random() < 0.72) {
+  if (focusedNode) {
+    const neighborIds = map.links
+      .filter((l) => l.source === focusedNode.id || l.target === focusedNode.id)
+      .map((l) => (l.source === focusedNode.id ? l.target : l.source))
+      .filter((id) => allNodeById.has(id) && id !== focusedNode.id);
+
+    const peerPool =
+      neighborIds.length > 0 && Math.random() < 0.78
+        ? neighborIds.map((id) => allNodeById.get(id)!)
+        : activeNodes.filter((n) => n.id !== focusedNode.id);
+
+    const peer = peerPool.length > 0 ? pickRandom(peerPool) : focusedNode;
+    if (Math.random() < 0.5) {
+      srcNode = focusedNode;
+      dstNode = peer;
+    } else {
+      srcNode = peer;
+      dstNode = focusedNode;
+    }
+  } else if (matchingLinks.length > 0 && Math.random() < 0.72) {
     const link = pickRandom(matchingLinks);
     const a = nodeById.get(link.source)!;
     const b = nodeById.get(link.target)!;

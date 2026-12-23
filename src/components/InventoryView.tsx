@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, ChevronLeft, ChevronRight, Search } from 'lucide-react';
+import { ArrowUpRight, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 import type { NetworkNode, NodeStatus, TopologyMap } from '../types/network';
 import { DeviceIcon, OS_LABELS, ROLE_CHIP_STYLES, ROLE_LABELS, STATUS_META } from './DeviceIcon';
 
@@ -59,7 +59,7 @@ export function InventoryView({ map, onInspectNode, onOpenAddHost }: InventoryVi
             <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
               Host & Service Inventory
             </h1>
-            <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+            <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400 tabular-nums">
               {map.name} · {map.nodes.length} / {COMMUNITY_MAX_NODES} nodes across {new Set(map.nodes.map((n) => n.subnet)).size} subnets
             </p>
           </div>
@@ -72,8 +72,19 @@ export function InventoryView({ map, onInspectNode, onOpenAddHost }: InventoryVi
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search IP, hostname, port..."
-                className="h-9 w-60 pl-9 pr-3 text-sm rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-slate-900 dark:text-zinc-100"
+                aria-label="Search inventory"
+                className="h-9 w-60 pl-9 pr-8 text-sm rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
               />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear search"
+                  className="w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-200 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <div className="flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950">
@@ -129,7 +140,26 @@ export function InventoryView({ map, onInspectNode, onOpenAddHost }: InventoryVi
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-neutral-800 text-xs">
-                  {pagedNodes.map((node: NetworkNode) => {
+                  {pagedNodes.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="px-4 py-10 text-center text-slate-500 dark:text-zinc-400">
+                        <div className="space-y-2">
+                          <p>No hosts match your current search or status filter.</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuery('');
+                              setStatusFilter('all');
+                            }}
+                            className="px-3 py-1.5 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-800 dark:text-zinc-200 font-medium cursor-pointer"
+                          >
+                            Reset Filters
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    pagedNodes.map((node: NetworkNode) => {
                     const statusMeta = STATUS_META[node.status];
                     const chipStyle = ROLE_CHIP_STYLES[node.role];
                     const openPorts = node.services.filter((s) => s.state === 'open');
@@ -173,7 +203,8 @@ export function InventoryView({ map, onInspectNode, onOpenAddHost }: InventoryVi
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+                  )}
                 </tbody>
               </table>
             </div>

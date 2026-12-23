@@ -315,3 +315,125 @@ export function createSubnetZoneTexture(
   tex.needsUpdate = true;
   return tex;
 }
+
+export function createTierLabelTexture(
+  tierCode: string,
+  title: string,
+  nodeCount: number,
+  accentHex: string,
+  isDark: boolean,
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+
+  roundRectPath(ctx, 4, 4, 504, 120, 8);
+  ctx.fillStyle = isDark ? 'rgba(6, 15, 29, 0.92)' : 'rgba(248, 250, 252, 0.95)';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = accentHex;
+  ctx.stroke();
+
+  ctx.fillStyle = accentHex;
+  ctx.fillRect(18, 20, 10, 88);
+
+  ctx.font = 'bold 20px monospace';
+  ctx.fillStyle = accentHex;
+  ctx.fillText(tierCode.toUpperCase(), 42, 46);
+
+  ctx.font = 'bold 30px sans-serif';
+  ctx.fillStyle = isDark ? '#f8fafc' : '#0f172a';
+  ctx.fillText(title.slice(0, 24), 42, 86);
+
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 22px monospace';
+  ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
+  ctx.fillText(`${nodeCount} ${nodeCount === 1 ? 'HOST' : 'HOSTS'}`, 484, 72);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function createLayerDeckTexture(
+  accentHex: string,
+  isDark: boolean,
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  // Translucent architectural blueprint glass backing
+  ctx.fillStyle = isDark ? '#07172b' : '#e6f0fb';
+  ctx.fillRect(0, 0, size, size);
+
+  // Minor blueprint grid lines
+  const step = size / 16;
+  ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(30, 58, 138, 0.11)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 16; i++) {
+    const p = i * step;
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, size);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, p);
+    ctx.lineTo(size, p);
+    ctx.stroke();
+  }
+
+  // Major 4x4 grid divisions tinted with the tier's accent
+  ctx.strokeStyle = accentHex;
+  ctx.globalAlpha = isDark ? 0.3 : 0.28;
+  ctx.lineWidth = 2;
+  for (let i = 1; i < 4; i++) {
+    const p = (size / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, size);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, p);
+    ctx.lineTo(size, p);
+    ctx.stroke();
+  }
+
+  // Crisp inner perimeter drafting frame & corner alignment brackets
+  ctx.globalAlpha = isDark ? 0.72 : 0.65;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(10, 10, size - 20, size - 20);
+
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = accentHex;
+  const bLen = 28;
+  const bThick = 5;
+  const corners: Array<[number, number, number, number]> = [
+    [10, 10, 1, 1],
+    [size - 10, 10, -1, 1],
+    [10, size - 10, 1, -1],
+    [size - 10, size - 10, -1, -1],
+  ];
+  for (const [cx, cy, sx, sy] of corners) {
+    ctx.fillRect(sx > 0 ? cx : cx - bLen, sy > 0 ? cy : cy - bThick, bLen, bThick);
+    ctx.fillRect(sx > 0 ? cx : cx - bThick, sy > 0 ? cy : cy - bLen, bThick, bLen);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+
+

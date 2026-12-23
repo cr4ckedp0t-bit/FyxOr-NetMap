@@ -58,6 +58,7 @@ export function applyTopologyLayout(
 ): NetworkNode[] {
   if (nodes.length === 0) return nodes;
 
+  const dense = nodes.length >= 40;
   let laidOut: NetworkNode[];
   if (mode === 'hierarchical') {
     laidOut = computeHierarchicalLayout(nodes, links, width);
@@ -69,7 +70,7 @@ export function applyTopologyLayout(
     laidOut = computeForceLayout(nodes, links, width, height);
   }
 
-  return resolveChipOverlaps(laidOut);
+  return resolveChipOverlaps(laidOut, dense ? 214 : MIN_SEP_X, dense ? 112 : MIN_SEP_Y);
 }
 
 function findRootNodeId(nodes: NetworkNode[], links: NetworkLink[]): string {
@@ -151,13 +152,17 @@ function computeHierarchicalLayout(
   }
 
   const sortedLevels = Array.from(byLevel.keys()).sort((a, b) => a - b);
-  const topPad = 100;
-  const yStep = 160;
-  const minXSpacing = 250;
+  const dense = nodes.length >= 40;
+  const xSpacing = dense ? 222 : 250;
+  const subRowGap = dense ? 120 : 140;
+  const levelGap = dense ? 168 : 160;
+  // Cap nodes per visual row so large topologies wrap into a screen-proportioned rectangle instead of an ultra-wide ribbon
+  const maxPerRow = dense ? Math.max(8, Math.min(12, Math.ceil(Math.sqrt(nodes.length * 1.35)))) : 12;
 
   const coords = new Map<string, { x: number; y: number }>();
+  let cursorY = 100;
 
-  sortedLevels.forEach((lvl, rowIdx) => {
+  sortedLevels.forEach((lvl) => {
     const group = byLevel.get(lvl) ?? [];
     // Order by parent X barycenter first, then subnet, then IP to reduce link crossings
     group.sort((a, b) => {
@@ -175,17 +180,24 @@ function computeHierarchicalLayout(
       return a.subnet.localeCompare(b.subnet) || a.ip.localeCompare(b.ip);
     });
 
-    const count = group.length;
-    const totalW = (count - 1) * minXSpacing;
-    const startX = width / 2 - totalW / 2;
-    const y = topPad + rowIdx * yStep;
+    const subRows = Math.max(1, Math.ceil(group.length / maxPerRow));
+    const perRow = Math.ceil(group.length / subRows);
 
-    group.forEach((node, idx) => {
-      coords.set(node.id, {
-        x: Math.round(startX + idx * minXSpacing),
-        y: Math.round(y),
+    for (let r = 0; r < subRows; r++) {
+      const rowNodes = group.slice(r * perRow, (r + 1) * perRow);
+      const totalW = (rowNodes.length - 1) * xSpacing;
+      const startX = width / 2 - totalW / 2;
+      const y = cursorY + r * subRowGap;
+
+      rowNodes.forEach((node, idx) => {
+        coords.set(node.id, {
+          x: Math.round(startX + idx * xSpacing),
+          y: Math.round(y),
+        });
       });
-    });
+    }
+
+    cursorY += (subRows - 1) * subRowGap + levelGap;
   });
 
   return nodes.map((n) => ({
@@ -224,8 +236,8 @@ function computeRadialLayout(
         return;
       }
       // Guarantee enough circumference so adjacent chips never collide
-      const minCircumferenceRadius = (group.length * 255) / (Math.PI * 2);
-      const radius = Math.max(prevRadius + 205, minCircumferenceRadius, 210);
+      const minCircumferenceRadius = (group.length * 235) / (Math.PI * 2);
+      const radius = Math.max(prevRadius + 195, minCircumferenceRadius, 210);
       prevRadius = radius;
 
       group.sort((a, b) => a.subnet.localeCompare(b.subnet) || a.hostname.localeCompare(b.hostname));
@@ -253,30 +265,51 @@ function computeSubnetGridLayout(nodes: NetworkNode[], width: number): NetworkNo
     groups.set(key, arr);
   }
 
+  const sortedZones = Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const dense = nodes.length >= 40;
+  const xGap = dense ? 222 : 250;
+  const yGap = dense ? 124 : 148;
+  const zonePadX = 160;
+  const zonePadY = 120;
+
+  // Arrange subnet zones in a balanced multi-column grid instead of a single tall vertical column
+  const zoneCols =
+    sortedZones.length <= 2 ? sortedZones.length : Math.min(3, Math.ceil(Math.sqrt(sortedZones.length * 1.25)));
+
+  const zoneLayouts = sortedZones.map(([, group]) => {
+    group.sort((a, b) => a.ip.localeCompare(b.ip));
+    const colsPerZone = Math.min(group.length, dense ? Math.max(3, Math.min(5, Math.ceil(Math.sqrt(group.length * 1.2)))) : 4);
+    const rows = Math.ceil(group.length / Math.max(1, colsPerZone));
+    const zoneW = Math.max(1, colsPerZone - 1) * xGap + 220;
+    const zoneH = Math.max(1, rows - 1) * yGap + 120;
+    return { group, colsPerZone, rows, zoneW, zoneH };
+  });
+
   const coords = new Map<string, { x: number; y: number }>();
-  const colsPerZone = 4;
-  const xGap = 250;
-  const yGap = 148;
   let cursorY = 120;
 
-  Array.from(groups.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .forEach(([, group]) => {
-      group.sort((a, b) => a.ip.localeCompare(b.ip));
-      const rows = Math.ceil(group.length / colsPerZone);
-      const cols = Math.min(group.length, colsPerZone);
-      const startX = width / 2 - ((cols - 1) * xGap) / 2;
+  for (let i = 0; i < zoneLayouts.length; i += zoneCols) {
+    const rowZones = zoneLayouts.slice(i, i + zoneCols);
+    const totalRowW =
+      rowZones.reduce((sum, z) => sum + z.zoneW, 0) + Math.max(0, rowZones.length - 1) * zonePadX;
+    let cursorX = width / 2 - totalRowW / 2;
+    let maxRowH = 0;
 
-      group.forEach((node, idx) => {
-        const col = idx % colsPerZone;
-        const row = Math.floor(idx / colsPerZone);
+    for (const zone of rowZones) {
+      zone.group.forEach((node, idx) => {
+        const col = idx % zone.colsPerZone;
+        const row = Math.floor(idx / zone.colsPerZone);
         coords.set(node.id, {
-          x: Math.round(startX + col * xGap),
+          x: Math.round(cursorX + 110 + col * xGap),
           y: Math.round(cursorY + row * yGap),
         });
       });
-      cursorY += rows * yGap + 100;
-    });
+      cursorX += zone.zoneW + zonePadX;
+      if (zone.zoneH > maxRowH) maxRowH = zone.zoneH;
+    }
+
+    cursorY += maxRowH + zonePadY;
+  }
 
   return nodes.map((n) => ({
     ...n,

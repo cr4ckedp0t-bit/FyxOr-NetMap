@@ -1,10 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Box, Check, Copy, Download, Globe, Loader2, MonitorDown, Terminal, X } from 'lucide-react';
 import type { DeviceRole, NetworkNode, NodeStatus, OsFamily, TopologyMap } from '../types/network';
 import { OS_LABELS, ROLE_LABELS } from './DeviceIcon';
 import { deriveSubnetFromIp, exportTopologyAsMarkdown, exportTopologyAsSvg } from '../utils/parsers';
 import { triggerProtectedDownload } from '../utils/authClient';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+
+declare const __APP_VERSION__: string;
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.7.0';
 
 interface AddHostModalProps {
   existingNodes: NetworkNode[];
@@ -21,6 +24,14 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
   const [status, setStatus] = useState<NodeStatus>('up');
   const [portsRaw, setPortsRaw] = useState('22/ssh, 443/https');
   const [parentId, setParentId] = useState(existingNodes[0]?.id ?? '');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,17 +79,27 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-host-modal-title"
+        className="w-full max-w-md bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden"
+      >
         <div className="px-5 py-4 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between">
-          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+          <h2 id="add-host-modal-title" className="font-display text-base font-semibold text-slate-900 dark:text-white">
             Add Host to Topology
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-neutral-900 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             <X className="w-4 h-4" />
           </button>
@@ -87,7 +108,7 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
         <form onSubmit={handleSubmit} className="p-5 space-y-4 text-sm">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-zinc-400 mb-1">
                 Hostname
               </label>
               <input
@@ -95,7 +116,7 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
                 required
                 value={hostname}
                 onChange={(e) => setHostname(e.target.value)}
-                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs"
+                className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
               />
             </div>
             <div>
@@ -211,13 +232,13 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
             <button
               type="button"
               onClick={onClose}
-              className="h-9 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 text-xs font-medium cursor-pointer"
+              className="h-9 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-neutral-900 text-xs font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="h-9 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium cursor-pointer"
+              className="h-9 px-4 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 text-white text-xs font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
             >
               Add Host
             </button>
@@ -241,6 +262,14 @@ export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportMo
   const [exporting3d, setExporting3d] = useState<'glb' | 'html' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const { isInstallable, isInstalled, install } = usePWAInstall();
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const downloadBlob = (content: BlobPart, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
@@ -290,9 +319,13 @@ export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportMo
   };
 
   const handleCopyJson = async () => {
-    await navigator.clipboard.writeText(JSON.stringify(map, null, 2));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(map, null, 2));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setExportError('Clipboard access was blocked by the browser.');
+    }
   };
 
   const linuxInstallCmd =
@@ -311,28 +344,42 @@ StartupWMClass=FyxOr NetMap
 `;
 
   const handleCopyLinuxCmd = async () => {
-    await navigator.clipboard.writeText(linuxInstallCmd);
-    setCopiedCmd(true);
-    setTimeout(() => setCopiedCmd(false), 1800);
+    try {
+      await navigator.clipboard.writeText(linuxInstallCmd);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      setExportError('Clipboard access was blocked by the browser.');
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        className="w-full max-w-md max-h-[90vh] flex flex-col bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden"
+      >
         <div className="px-5 py-4 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between shrink-0">
           <div>
-            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h2 id="export-modal-title" className="font-display text-base font-semibold text-slate-900 dark:text-white">
               Export Topology
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {map.name} · {map.nodes.length} hosts
+            <p className="text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+              {map.name} · {map.nodes.length} host{map.nodes.length === 1 ? '' : 's'}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-neutral-900 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             <X className="w-4 h-4" />
           </button>
@@ -342,10 +389,10 @@ StartupWMClass=FyxOr NetMap
           <button
             type="button"
             onClick={() => downloadBlob(exportTopologyAsSvg(map, isDark), `${slug}.svg`, 'image/svg+xml')}
-            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium cursor-pointer"
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 flex items-center justify-between text-sm font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             <span>Vector Diagram (SVG)</span>
-            <Download className="w-4 h-4 text-slate-500" />
+            <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
           </button>
 
           <button
@@ -369,16 +416,16 @@ StartupWMClass=FyxOr NetMap
             type="button"
             disabled={exporting3d !== null}
             onClick={handleExportGlb}
-            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 flex items-center justify-between text-sm font-medium cursor-pointer"
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 disabled:opacity-60 flex items-center justify-between text-sm font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             <span className="flex items-center gap-2">
-              <Box className="w-4 h-4 text-slate-500" />
+              <Box className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
               {exporting3d === 'glb' ? 'Generating 3D GLB Model...' : '3D Environment Model (GLB)'}
             </span>
             {exporting3d === 'glb' ? (
-              <Loader2 className="w-4 h-4 animate-spin text-slate-500" />
+              <Loader2 className="w-4 h-4 animate-spin text-slate-500 dark:text-zinc-400" />
             ) : (
-              <Download className="w-4 h-4 text-slate-500" />
+              <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
             )}
           </button>
 
@@ -391,25 +438,25 @@ StartupWMClass=FyxOr NetMap
           <button
             type="button"
             onClick={() => downloadBlob(JSON.stringify(map, null, 2), `${slug}.json`, 'application/json')}
-            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium cursor-pointer"
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 flex items-center justify-between text-sm font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             <span>FyxOr NetMap Topology Data (JSON)</span>
-            <Download className="w-4 h-4 text-slate-500" />
+            <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
           </button>
 
           <button
             type="button"
             onClick={() => downloadBlob(exportTopologyAsMarkdown(map), `${slug}-inventory.md`, 'text/markdown')}
-            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-sm font-medium cursor-pointer"
+            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 flex items-center justify-between text-sm font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             <span>Host Inventory Report (Markdown)</span>
-            <Download className="w-4 h-4 text-slate-500" />
+            <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
           </button>
 
           <button
             type="button"
             onClick={handleCopyJson}
-            className="w-full h-11 px-4 rounded-lg bg-slate-900 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 hover:bg-slate-800 text-white flex items-center justify-center gap-2 text-sm font-medium cursor-pointer"
+            className="w-full h-11 px-4 rounded-lg bg-slate-900 dark:bg-cyan-500 dark:text-black dark:hover:bg-cyan-400 hover:bg-slate-800 text-white flex items-center justify-center gap-2 text-sm font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
           >
             {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
             {copied ? 'Copied JSON to Clipboard' : 'Copy Topology JSON'}
@@ -417,13 +464,13 @@ StartupWMClass=FyxOr NetMap
 
           <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 space-y-2.5">
             <div className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-              Download Updated App Package (v2.5.0 — SNMPv3, 30-Day History, Daemon &amp; Live NIC)
+              Self-Host App Package (v{APP_VERSION} — 2D Blueprint, 3D Layers, Monitoring &amp; Live NIC)
             </div>
 
             <button
               type="button"
-              onClick={() => void triggerProtectedDownload('/api/download/fyxor-netmap.zip?v=2.5.0', 'fyxor-netmap-latest.zip')}
-              className="w-full h-10 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 flex items-center justify-between text-xs font-medium cursor-pointer"
+              onClick={() => void triggerProtectedDownload(`/api/download/fyxor-netmap.zip?v=${APP_VERSION}`, `fyxor-netmap-v${APP_VERSION}.zip`)}
+              className="w-full h-10 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 flex items-center justify-between text-xs font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
             >
               <span>Download Full App Source &amp; Build (.zip)</span>
               <Download className="w-4 h-4" />
@@ -431,11 +478,11 @@ StartupWMClass=FyxOr NetMap
 
             <button
               type="button"
-              onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.5.0', 'fyxor-netmap-linux.tar.gz')}
-              className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 text-slate-800 dark:text-zinc-200 flex items-center justify-between text-xs font-medium cursor-pointer"
+              onClick={() => void triggerProtectedDownload(`/api/download/linux-bundle.tar.gz?v=${APP_VERSION}`, `fyxor-netmap-linux-v${APP_VERSION}.tar.gz`)}
+              className="w-full h-10 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 text-slate-800 dark:text-zinc-200 flex items-center justify-between text-xs font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
             >
               <span>Download Local Linux Installer (.tar.gz)</span>
-              <Download className="w-4 h-4 text-slate-500" />
+              <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
             </button>
 
             <button

@@ -3,11 +3,14 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Compass,
   Crosshair,
   Footprints,
+  Layers,
+  LayoutGrid,
   Orbit,
   PanelRightOpen,
   RotateCcw,
@@ -15,7 +18,12 @@ import {
 import type { NetworkNode, TopologyMap } from '../types/network';
 import { DeviceIcon, ROLE_LABELS, STATUS_META } from './DeviceIcon';
 import { MapSelectorDropdown } from './MapSelectorDropdown';
-import { buildTopologyWorld, type BuiltTopologyWorld } from '../three/buildTopologyWorld';
+import {
+  buildTopologyWorld,
+  type BuiltTopologyWorld,
+  type LayerTierMeta,
+  type ThreeSceneMode,
+} from '../three/buildTopologyWorld';
 
 interface Walkthrough3DViewProps {
   map: TopologyMap;
@@ -23,6 +31,8 @@ interface Walkthrough3DViewProps {
   selectedNodeId: string | null;
   inspectorOpen: boolean;
   isDark: boolean;
+  sceneMode?: ThreeSceneMode;
+  onChangeSceneMode?: (mode: ThreeSceneMode) => void;
   onSelectMap: (mapId: string) => void;
   onDeleteMap: (mapId: string) => void;
   onSelectNode: (nodeId: string | null) => void;
@@ -54,20 +64,42 @@ export function Walkthrough3DView({
   selectedNodeId,
   inspectorOpen,
   isDark,
+  sceneMode: controlledSceneMode,
+  onChangeSceneMode,
   onSelectMap,
   onDeleteMap,
   onSelectNode,
   onToggleInspector,
 }: Walkthrough3DViewProps) {
   const mountRef = useRef<HTMLDivElement>(null);
-  const [cameraMode, setCameraMode] = useState<CameraMode>('walk');
+  const [internalSceneMode, setInternalSceneMode] = useState<ThreeSceneMode>(controlledSceneMode ?? 'floor');
+  const sceneMode: ThreeSceneMode = controlledSceneMode ?? internalSceneMode;
+  const [cameraMode, setCameraMode] = useState<CameraMode>(() =>
+    (controlledSceneMode ?? 'floor') === 'layers' ? 'overview' : 'walk'
+  );
+  const [focusedTier, setFocusedTier] = useState<number | null>(null);
+  const [layerTiers, setLayerTiers] = useState<LayerTierMeta[]>([]);
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
 
-  const cameraModeRef = useRef<CameraMode>('walk');
+  const sceneModeRef = useRef<ThreeSceneMode>(sceneMode);
+  sceneModeRef.current = sceneMode;
+
+  const cameraModeRef = useRef<CameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
+
+  // Sync camera mode smoothly when controlled sceneMode switches from the TopBar dropdown
+  const prevSceneModePropRef = useRef<ThreeSceneMode>(sceneMode);
+  useEffect(() => {
+    if (prevSceneModePropRef.current !== sceneMode) {
+      prevSceneModePropRef.current = sceneMode;
+      setFocusedTier(null);
+      orbitGlideRef.current.active = false;
+      setCameraMode(sceneMode === 'layers' ? 'overview' : 'walk');
+    }
+  }, [sceneMode]);
 
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
   selectedNodeIdRef.current = selectedNodeId;
@@ -78,7 +110,7 @@ export function Walkthrough3DView({
   const mapRef = useRef<TopologyMap>(map);
   mapRef.current = map;
 
-  // Only rebuild the entire WebGL scene when structural topology or theme changes
+  // Only rebuild the entire WebGL scene when structural topology, presentation mode, or theme changes
   // (prevents full context tear-down on 15s monitoring polls or status updates).
   const sceneSignature = useMemo(() => {
     const nodeSig = map.nodes
@@ -87,12 +119,22 @@ export function Walkthrough3DView({
     const linkSig = map.links
       .map((l) => `${l.id}:${l.source}>${l.target}:${l.type}`)
       .join('|');
-    return `${map.id}::${isDark ? 'd' : 'l'}::${nodeSig}::${linkSig}`;
-  }, [map.id, map.nodes, map.links, isDark]);
+    return `${map.id}::${sceneMode}::${isDark ? 'd' : 'l'}::${nodeSig}::${linkSig}`;
+  }, [map.id, map.nodes, map.links, sceneMode, isDark]);
 
   // Imperative bridge refs for teleporting/resetting from React controls
   const worldRef = useRef<BuiltTopologyWorld | null>(null);
-  const lastMapIdRef = useRef<string | null>(null);
+  const orbitControlRef = useRef<{ orbit: OrbitControls; camera: THREE.PerspectiveCamera } | null>(null);
+  const orbitGlideRef = useRef<{
+    target: THREE.Vector3;
+    camPos: THREE.Vector3;
+    active: boolean;
+  }>({
+    target: new THREE.Vector3(),
+    camPos: new THREE.Vector3(),
+    active: false,
+  });
+  const lastSceneKeyRef = useRef<string | null>(null);
   const teleportTargetRef = useRef<{
     pos: THREE.Vector3;
     yaw: number;
@@ -121,7 +163,76 @@ export function Walkthrough3DView({
     [map.nodes, selectedNodeId]
   );
 
-  // Trigger smooth teleport in front of a chosen host
+  const downNodes = useMemo(
+    () => map.nodes.filter((n) => n.status === 'down'),
+    [map.nodes]
+  );
+  const downFocusCursorRef = useRef(0);
+
+  const focusNextDownHost = () => {
+    if (downNodes.length === 0) return;
+    const idx = downFocusCursorRef.current % downNodes.length;
+    downFocusCursorRef.current = (idx + 1) % downNodes.length;
+    focusHost(downNodes[idx].id);
+  };
+
+  const handleChangeSceneMode = (nextMode: ThreeSceneMode) => {
+    if (onChangeSceneMode) {
+      onChangeSceneMode(nextMode);
+    } else {
+      setInternalSceneMode(nextMode);
+    }
+    setFocusedTier(null);
+    orbitGlideRef.current.active = false;
+    setCameraMode(nextMode === 'layers' ? 'overview' : 'walk');
+  };
+
+  const handleFocusTier = (tierIndex: number | null) => {
+    const world = worldRef.current;
+    setFocusedTier(tierIndex);
+    if (!world) return;
+    world.setFocusedTier(tierIndex);
+
+    if (cameraModeRef.current === 'walk') {
+      if (tierIndex === null) {
+        teleportTargetRef.current = {
+          pos: world.spawnPosition.clone(),
+          yaw: world.spawnYaw,
+          pitch: -0.05,
+          active: true,
+        };
+        return;
+      }
+      const tier = world.layerTiers.find((t) => t.index === tierIndex);
+      if (!tier) return;
+      teleportTargetRef.current = {
+        pos: new THREE.Vector3(0, tier.y + 2.4, tier.slabD / 2 + 10),
+        yaw: 0,
+        pitch: -0.06,
+        active: true,
+      };
+      return;
+    }
+
+    if (tierIndex === null) {
+      orbitGlideRef.current.target.copy(world.overviewTarget);
+      orbitGlideRef.current.camPos.copy(world.overviewCameraPos);
+      orbitGlideRef.current.active = true;
+      return;
+    }
+
+    const tier = world.layerTiers.find((t) => t.index === tierIndex);
+    if (!tier) return;
+    orbitGlideRef.current.target.set(0, tier.y + 1.4, 0);
+    orbitGlideRef.current.camPos.set(
+      tier.slabW * 0.56,
+      tier.y + 7.4,
+      Math.max(tier.slabW, tier.slabD) * 0.78
+    );
+    orbitGlideRef.current.active = true;
+  };
+
+  // Trigger smooth focus/teleport in front of a chosen host
   const focusHost = (nodeId: string) => {
     const world = worldRef.current;
     if (!world) return;
@@ -129,6 +240,41 @@ export function Walkthrough3DView({
     if (!nodePos) return;
 
     onSelectNode(nodeId);
+
+    // For Layer Stack hosts, spotlight the tier and glide whichever camera mode is active
+    if (sceneModeRef.current === 'layers') {
+      const matchingTier = world.layerTiers.find((t) => Math.abs(t.y - nodePos.y) < 0.6);
+      if (matchingTier) {
+        setFocusedTier(matchingTier.index);
+        world.setFocusedTier(matchingTier.index);
+      }
+      if (cameraModeRef.current === 'walk') {
+        const radial = new THREE.Vector3(nodePos.x, 0, nodePos.z);
+        if (radial.lengthSq() < 0.1) {
+          radial.set(0, 0, 1);
+        } else {
+          radial.normalize();
+        }
+        const standPos = new THREE.Vector3(
+          nodePos.x + radial.x * 5.2,
+          nodePos.y + 2.1,
+          nodePos.z + radial.z * 5.2
+        );
+        const lookDx = nodePos.x - standPos.x;
+        const lookDz = nodePos.z - standPos.z;
+        teleportTargetRef.current = {
+          pos: standPos,
+          yaw: Math.atan2(-lookDx, -lookDz),
+          pitch: -0.1,
+          active: true,
+        };
+        return;
+      }
+      orbitGlideRef.current.target.set(nodePos.x, nodePos.y + 1.4, nodePos.z);
+      orbitGlideRef.current.camPos.set(nodePos.x + 7.5, nodePos.y + 4.8, nodePos.z + 8.5);
+      orbitGlideRef.current.active = true;
+      return;
+    }
 
     // Stand 4.4m radially outward from host looking back toward it
     const radial = new THREE.Vector3(nodePos.x, 0, nodePos.z);
@@ -142,6 +288,7 @@ export function Walkthrough3DView({
       1.72,
       nodePos.z + radial.z * 4.4
     );
+
     const lookDx = nodePos.x - standPos.x;
     const lookDz = nodePos.z - standPos.z;
     const targetYaw = Math.atan2(-lookDx, -lookDz);
@@ -161,6 +308,16 @@ export function Walkthrough3DView({
   const resetSpawn = () => {
     const world = worldRef.current;
     if (!world) return;
+    if (sceneModeRef.current === 'layers') {
+      setFocusedTier(null);
+      world.setFocusedTier(null);
+    }
+    if (cameraModeRef.current === 'overview') {
+      orbitGlideRef.current.target.copy(world.overviewTarget);
+      orbitGlideRef.current.camPos.copy(world.overviewCameraPos);
+      orbitGlideRef.current.active = true;
+      return;
+    }
     teleportTargetRef.current = {
       pos: world.spawnPosition.clone(),
       yaw: world.spawnYaw,
@@ -270,18 +427,28 @@ export function Walkthrough3DView({
     rimLight.position.set(-24, 16, -20);
     scene.add(rimLight);
 
-    const camera = new THREE.PerspectiveCamera(62, width / height, 0.12, 260);
+    const camera = new THREE.PerspectiveCamera(62, width / height, 0.12, 420);
     camera.rotation.order = 'YXZ';
 
     const currentMap = mapRef.current;
-    const world = buildTopologyWorld(currentMap, isDark, renderer.capabilities.getMaxAnisotropy());
+    const activeSceneMode = sceneModeRef.current;
+    const world = buildTopologyWorld(currentMap, isDark, renderer.capabilities.getMaxAnisotropy(), {
+      sceneMode: activeSceneMode,
+    });
     worldRef.current = world;
+    setLayerTiers(world.layerTiers);
     scene.add(world.root);
 
-    // Only reset player spawn when switching to a different map; preserve position during live host edits/probes
+    // Adapt camera clip plane and atmospheric fog for larger 100-node stacks
+    camera.far = Math.max(320, world.boundsRadius * 6.5);
+    camera.updateProjectionMatrix();
+    scene.fog = new THREE.FogExp2(skyBgHex, Math.min(0.0115, 0.42 / Math.max(36, world.boundsRadius)));
+
+    // Only reset player spawn when switching map or 3D presentation mode; preserve position during live host edits/probes
     const walkState = walkStateRef.current;
-    if (lastMapIdRef.current !== currentMap.id) {
-      lastMapIdRef.current = currentMap.id;
+    const sceneKey = `${currentMap.id}::${activeSceneMode}`;
+    if (lastSceneKeyRef.current !== sceneKey) {
+      lastSceneKeyRef.current = sceneKey;
       walkState.pos.copy(world.spawnPosition);
       walkState.velX = 0;
       walkState.velZ = 0;
@@ -291,6 +458,8 @@ export function Walkthrough3DView({
       walkState.pitch = -0.05;
       walkState.bobPhase = 0;
       teleportTargetRef.current.active = false;
+      orbitGlideRef.current.active = false;
+      setFocusedTier(null);
     }
 
     camera.position.copy(walkState.pos);
@@ -300,13 +469,18 @@ export function Walkthrough3DView({
     const orbit = new OrbitControls(camera, renderer.domElement);
     orbit.enableDamping = true;
     orbit.dampingFactor = 0.07;
-    orbit.maxPolarAngle = Math.PI / 2 - 0.04;
+    orbit.maxPolarAngle = activeSceneMode === 'layers' ? Math.PI * 0.58 : Math.PI / 2 - 0.04;
     orbit.minDistance = 4;
-    orbit.maxDistance = Math.max(65, world.boundsRadius * 2.2);
-    orbit.target.set(0, 1.2, 0);
+    orbit.maxDistance = Math.max(65, world.boundsRadius * 2.4);
+    orbit.target.copy(world.overviewTarget);
     orbit.enabled = cameraModeRef.current === 'overview';
+    const onOrbitStart = () => {
+      orbitGlideRef.current.active = false;
+    };
+    orbit.addEventListener('start', onOrbitStart);
+    orbitControlRef.current = { orbit, camera };
     if (orbit.enabled) {
-      camera.position.set(0, Math.max(18, world.boundsRadius * 0.72), world.boundsRadius * 0.95);
+      camera.position.copy(world.overviewCameraPos);
       orbit.update();
     }
 
@@ -319,6 +493,7 @@ export function Walkthrough3DView({
     const raycaster = new THREE.Raycaster();
     const ndc = new THREE.Vector2();
 
+    let pointerDownOnCanvas = false;
     let isDraggingLook = false;
     let dragDistance = 0;
     let lastPointerX = 0;
@@ -328,8 +503,22 @@ export function Walkthrough3DView({
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
+      if (
+        e.code === 'Space' ||
+        e.code === 'ArrowUp' ||
+        e.code === 'ArrowDown' ||
+        e.code === 'ArrowLeft' ||
+        e.code === 'ArrowRight'
+      ) {
+        e.preventDefault();
+      }
       keys.add(e.code);
-      if (e.code === 'Space' && cameraModeRef.current === 'walk' && walkState.grounded) {
+      if (
+        e.code === 'Space' &&
+        cameraModeRef.current === 'walk' &&
+        activeSceneMode !== 'layers' &&
+        walkState.grounded
+      ) {
         walkState.velY = 5.4;
         walkState.grounded = false;
       }
@@ -339,6 +528,12 @@ export function Walkthrough3DView({
       keys.delete(e.code);
     };
 
+    const onWindowBlur = () => {
+      keys.clear();
+      pointerDownOnCanvas = false;
+      isDraggingLook = false;
+    };
+
     const onPointerLockChange = () => {
       const locked = document.pointerLockElement === renderer.domElement;
       setPointerLocked(locked);
@@ -346,6 +541,7 @@ export function Walkthrough3DView({
 
     const onPointerDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
+      pointerDownOnCanvas = true;
       isDraggingLook = true;
       dragDistance = 0;
       lastPointerX = e.clientX;
@@ -386,6 +582,8 @@ export function Walkthrough3DView({
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      if (!pointerDownOnCanvas) return;
+      pointerDownOnCanvas = false;
       const wasShortClick = dragDistance <= 6;
       isDraggingLook = false;
 
@@ -428,6 +626,7 @@ export function Walkthrough3DView({
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     document.addEventListener('pointerlockchange', onPointerLockChange);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
@@ -446,6 +645,11 @@ export function Walkthrough3DView({
     const _forward = new THREE.Vector3();
     const _right = new THREE.Vector3();
     const _moveDir = new THREE.Vector3();
+    const _upAxis = new THREE.Vector3(0, 1, 0);
+    const _orbitOffset = new THREE.Vector3();
+    const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    const maxTierY = world.layerTiers.reduce((acc, t) => Math.max(acc, t.y), 22);
+    const maxFlyY = Math.max(32, maxTierY + 14);
     const clock = new THREE.Clock();
 
     let prevMode: CameraMode = cameraModeRef.current;
@@ -479,11 +683,24 @@ export function Walkthrough3DView({
             document.exitPointerLock?.();
           }
           orbit.enabled = true;
-          orbit.target.set(0, 1.2, 0);
-          camera.position.set(0, Math.max(18, world.boundsRadius * 0.72), world.boundsRadius * 0.95);
+          orbit.target.copy(world.overviewTarget);
+          camera.position.copy(world.overviewCameraPos);
           orbit.update();
         } else {
           orbit.enabled = false;
+          if (activeSceneMode === 'layers') {
+            // Preserve current Layer Stack vantage point when switching from Flyover into Walk
+            _euler.setFromQuaternion(camera.quaternion, 'YXZ');
+            walkState.pos.copy(camera.position);
+            walkState.pos.y = THREE.MathUtils.clamp(walkState.pos.y, 1.2, maxFlyY);
+            walkState.yaw = _euler.y;
+            walkState.pitch = THREE.MathUtils.clamp(_euler.x, -Math.PI / 2.3, Math.PI / 2.3);
+            walkState.velX = 0;
+            walkState.velY = 0;
+            walkState.velZ = 0;
+            walkState.grounded = true;
+            teleportTargetRef.current.active = false;
+          }
           camera.position.copy(walkState.pos);
           camera.rotation.set(walkState.pitch, walkState.yaw, 0, 'YXZ');
         }
@@ -491,6 +708,7 @@ export function Walkthrough3DView({
       }
 
       if (mode === 'walk') {
+        const isLayerFreeWalk = activeSceneMode === 'layers';
         const tp = teleportTargetRef.current;
         if (tp.active) {
           walkState.pos.x = THREE.MathUtils.damp(walkState.pos.x, tp.pos.x, 7.5, dt);
@@ -508,8 +726,10 @@ export function Walkthrough3DView({
           }
         }
 
-        // Keyboard yaw turning (Q/E or ArrowLeft/ArrowRight when not strafing)
-        const turnSpeed = 1.9;
+        const isSprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+
+        // Keyboard yaw turning (Q/E)
+        const turnSpeed = isLayerFreeWalk ? (isSprint ? 2.4 : 1.7) : 1.9;
         if (keys.has('KeyQ')) {
           tp.active = false;
           walkState.yaw += turnSpeed * dt;
@@ -525,12 +745,17 @@ export function Walkthrough3DView({
 
         let fwdInput = 0;
         let strafeInput = 0;
+        let vertInput = 0;
         if (keys.has('KeyW') || keys.has('ArrowUp')) fwdInput += 1;
         if (keys.has('KeyS') || keys.has('ArrowDown')) fwdInput -= 1;
         if (keys.has('KeyD') || keys.has('ArrowRight')) strafeInput += 1;
         if (keys.has('KeyA') || keys.has('ArrowLeft')) strafeInput -= 1;
+        if (isLayerFreeWalk) {
+          if (keys.has('KeyR') || keys.has('Space')) vertInput += 1;
+          if (keys.has('KeyF') || keys.has('KeyC')) vertInput -= 1;
+        }
 
-        if (fwdInput !== 0 || strafeInput !== 0) {
+        if (fwdInput !== 0 || strafeInput !== 0 || vertInput !== 0) {
           tp.active = false;
         }
 
@@ -539,8 +764,7 @@ export function Walkthrough3DView({
         _moveDir.addScaledVector(_right, strafeInput);
         if (_moveDir.lengthSq() > 0) _moveDir.normalize();
 
-        const isSprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
-        const targetSpeed = isSprint ? 13.5 : 7.6;
+        const targetSpeed = isLayerFreeWalk ? (isSprint ? 28 : 15) : isSprint ? 13.5 : 7.6;
 
         walkState.velX = THREE.MathUtils.damp(walkState.velX, _moveDir.x * targetSpeed, 11, dt);
         walkState.velZ = THREE.MathUtils.damp(walkState.velZ, _moveDir.z * targetSpeed, 11, dt);
@@ -548,35 +772,43 @@ export function Walkthrough3DView({
         walkState.pos.x += walkState.velX * dt;
         walkState.pos.z += walkState.velZ * dt;
 
-        // Vertical jump / ground gravity
-        if (!walkState.grounded) {
-          walkState.velY -= 15.5 * dt;
-          walkState.pos.y += walkState.velY * dt;
-          if (walkState.pos.y <= 1.72) {
-            walkState.pos.y = 1.72;
-            walkState.velY = 0;
-            walkState.grounded = true;
+        if (isLayerFreeWalk) {
+          // Full Flyover-parity vertical elevation controls (R/Space up, F/C down) across all tiers
+          const targetVertSpeed = isSprint ? 20 : 11;
+          walkState.velY = THREE.MathUtils.damp(walkState.velY, vertInput * targetVertSpeed, 11, dt);
+          walkState.pos.y = THREE.MathUtils.clamp(walkState.pos.y + walkState.velY * dt, 1.2, maxFlyY);
+          walkState.grounded = true;
+        } else {
+          // Vertical jump / ground gravity on Campus Walk floor
+          if (!walkState.grounded) {
+            walkState.velY -= 15.5 * dt;
+            walkState.pos.y += walkState.velY * dt;
+            if (walkState.pos.y <= 1.72) {
+              walkState.pos.y = 1.72;
+              walkState.velY = 0;
+              walkState.grounded = true;
+            }
+          }
+
+          // Circle-vs-circle collider push-out so player slides cleanly around equipment pedestals
+          const playerRadius = 0.65;
+          for (const col of world.colliders) {
+            const dx = walkState.pos.x - col.x;
+            const dz = walkState.pos.z - col.z;
+            const minSep = col.radius + playerRadius;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < minSep * minSep) {
+              const d = Math.max(0.001, Math.sqrt(d2));
+              const push = minSep - d;
+              walkState.pos.x += (dx / d) * push;
+              walkState.pos.z += (dz / d) * push;
+            }
           }
         }
 
-        // Circle-vs-circle collider push-out so player slides cleanly around equipment pedestals
-        const playerRadius = 0.65;
-        for (const col of world.colliders) {
-          const dx = walkState.pos.x - col.x;
-          const dz = walkState.pos.z - col.z;
-          const minSep = col.radius + playerRadius;
-          const d2 = dx * dx + dz * dz;
-          if (d2 < minSep * minSep) {
-            const d = Math.max(0.001, Math.sqrt(d2));
-            const push = minSep - d;
-            walkState.pos.x += (dx / d) * push;
-            walkState.pos.z += (dz / d) * push;
-          }
-        }
-
-        // Clamp within architectural campus bounds
+        // Clamp within architectural bounds
         const rFromCenter = Math.hypot(walkState.pos.x, walkState.pos.z);
-        const maxWalkR = world.boundsRadius + 3.5;
+        const maxWalkR = isLayerFreeWalk ? Math.max(world.boundsRadius + 24, 52) : world.boundsRadius + 3.5;
         if (rFromCenter > maxWalkR) {
           const ratio = maxWalkR / rFromCenter;
           walkState.pos.x *= ratio;
@@ -585,7 +817,7 @@ export function Walkthrough3DView({
 
         const speedMag = Math.hypot(walkState.velX, walkState.velZ);
         let bobOffset = 0;
-        if (!reducedMotion && walkState.grounded && speedMag > 0.4) {
+        if (!isLayerFreeWalk && !reducedMotion && walkState.grounded && speedMag > 0.4) {
           walkState.bobPhase += dt * (isSprint ? 11 : 7.5);
           bobOffset = Math.sin(walkState.bobPhase) * 0.032 * Math.min(1, speedMag / 7);
         }
@@ -593,6 +825,75 @@ export function Walkthrough3DView({
         camera.position.set(walkState.pos.x, walkState.pos.y + bobOffset, walkState.pos.z);
         camera.rotation.set(walkState.pitch, walkState.yaw, 0, 'YXZ');
       } else {
+        // WASD / Arrow keys + R/F (elevation) + Q/E (orbit around target) navigation in Flyover mode
+        let flyFwd = 0;
+        let flyStrafe = 0;
+        let flyVert = 0;
+        let flyOrbitYaw = 0;
+        if (keys.has('KeyW') || keys.has('ArrowUp')) flyFwd += 1;
+        if (keys.has('KeyS') || keys.has('ArrowDown')) flyFwd -= 1;
+        if (keys.has('KeyD') || keys.has('ArrowRight')) flyStrafe += 1;
+        if (keys.has('KeyA') || keys.has('ArrowLeft')) flyStrafe -= 1;
+        if (keys.has('KeyR') || keys.has('Space')) flyVert += 1;
+        if (keys.has('KeyF') || keys.has('KeyC')) flyVert -= 1;
+        if (keys.has('KeyQ')) flyOrbitYaw += 1;
+        if (keys.has('KeyE')) flyOrbitYaw -= 1;
+
+        const glide = orbitGlideRef.current;
+        if (flyFwd !== 0 || flyStrafe !== 0 || flyVert !== 0 || flyOrbitYaw !== 0) {
+          glide.active = false;
+          const isFast = keys.has('ShiftLeft') || keys.has('ShiftRight');
+          const flySpeed = isFast ? 28 : 15;
+
+          // Compute camera-relative horizontal forward & right axes
+          camera.getWorldDirection(_forward);
+          _forward.y = 0;
+          if (_forward.lengthSq() > 0.0001) {
+            _forward.normalize();
+          } else {
+            _forward.set(0, 0, -1);
+          }
+          _right.crossVectors(_forward, _upAxis).normalize();
+
+          _moveDir.set(0, 0, 0);
+          _moveDir.addScaledVector(_forward, flyFwd);
+          _moveDir.addScaledVector(_right, flyStrafe);
+          if (_moveDir.lengthSq() > 0) _moveDir.normalize();
+
+          const dx = _moveDir.x * flySpeed * dt;
+          const dz = _moveDir.z * flySpeed * dt;
+          const dy = flyVert * (isFast ? 20 : 11) * dt;
+
+          camera.position.x += dx;
+          camera.position.z += dz;
+          orbit.target.x += dx;
+          orbit.target.z += dz;
+
+          const nextTargetY = THREE.MathUtils.clamp(orbit.target.y + dy, 0.5, maxFlyY);
+          const appliedDy = nextTargetY - orbit.target.y;
+          orbit.target.y = nextTargetY;
+          camera.position.y = Math.max(1.2, camera.position.y + appliedDy);
+
+          if (flyOrbitYaw !== 0) {
+            const angle = flyOrbitYaw * (isFast ? 1.8 : 1.1) * dt;
+            _orbitOffset.subVectors(camera.position, orbit.target);
+            _orbitOffset.applyAxisAngle(_upAxis, angle);
+            camera.position.copy(orbit.target).add(_orbitOffset);
+          }
+        } else if (glide.active) {
+          orbit.target.x = THREE.MathUtils.damp(orbit.target.x, glide.target.x, 6.5, dt);
+          orbit.target.y = THREE.MathUtils.damp(orbit.target.y, glide.target.y, 6.5, dt);
+          orbit.target.z = THREE.MathUtils.damp(orbit.target.z, glide.target.z, 6.5, dt);
+          camera.position.x = THREE.MathUtils.damp(camera.position.x, glide.camPos.x, 6.5, dt);
+          camera.position.y = THREE.MathUtils.damp(camera.position.y, glide.camPos.y, 6.5, dt);
+          camera.position.z = THREE.MathUtils.damp(camera.position.z, glide.camPos.z, 6.5, dt);
+          if (
+            orbit.target.distanceTo(glide.target) < 0.08 &&
+            camera.position.distanceTo(glide.camPos) < 0.14
+          ) {
+            glide.active = false;
+          }
+        }
         orbit.update();
       }
 
@@ -629,6 +930,7 @@ export function Walkthrough3DView({
       resizeObserver.disconnect();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
@@ -640,6 +942,8 @@ export function Walkthrough3DView({
         document.exitPointerLock?.();
       }
 
+      orbit.removeEventListener('start', onOrbitStart);
+      orbitControlRef.current = null;
       orbit.dispose();
       world.dispose();
       worldRef.current = null;
@@ -687,12 +991,20 @@ export function Walkthrough3DView({
       {/* Minimal Top-Left Scene Badge (opaque backing, no backdrop-filter, no pulsing dot) */}
       <div className="absolute top-3 left-3 z-10 flex items-center gap-2 rounded-lg border border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 px-3 py-1.5 shadow-md">
         <Compass className="w-4 h-4 text-cyan-500 shrink-0" />
-        <div className="text-xs">
+        <div className="text-xs tabular-nums">
           <span className="font-semibold text-slate-900 dark:text-white">{map.name}</span>
           <span className="mx-1.5 text-slate-400 dark:text-zinc-600">·</span>
           <span className="text-slate-600 dark:text-zinc-400">
             {map.nodes.length} host{map.nodes.length === 1 ? '' : 's'}
           </span>
+          {downNodes.length > 0 && (
+            <>
+              <span className="mx-1.5 text-slate-400 dark:text-zinc-600">·</span>
+              <span className="font-medium text-rose-600 dark:text-rose-400">
+                {downNodes.length} down
+              </span>
+            </>
+          )}
         </div>
         <span className="ml-1 rounded px-1.5 py-0.5 text-[11px] font-medium bg-slate-100 dark:bg-neutral-900 text-slate-700 dark:text-zinc-300 border border-slate-200 dark:border-neutral-800">
           {cameraMode === 'walk'
@@ -704,9 +1016,15 @@ export function Walkthrough3DView({
       </div>
 
       {/* Collapsible Bottom Control Dock (opaque dark/light solid backing, centered along bottom edge) */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-[min(96vw,880px)]">
-        <div className="rounded-xl border border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl overflow-hidden">
-          <div className="flex items-center justify-between gap-3 px-3 py-2 border-b border-slate-200 dark:border-neutral-800">
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(96vw,980px)]">
+        <div className="rounded-xl border border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl">
+          <div
+            className={`flex items-center justify-between gap-3 px-3 py-2 ${
+              !dockCollapsed || (sceneMode === 'layers' && layerTiers.length > 0)
+                ? 'border-b border-slate-200 dark:border-neutral-800'
+                : ''
+            }`}
+          >
             <div className="flex items-center gap-2 flex-wrap">
               {/* Map Switcher */}
               <MapSelectorDropdown
@@ -717,6 +1035,38 @@ export function Walkthrough3DView({
                 direction="up"
                 compact
               />
+
+              {/* 3D Presentation Mode Switcher (Campus default, Layer Stack) */}
+              <div
+                className="inline-flex rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-100 dark:bg-neutral-900 p-0.5"
+                role="group"
+                aria-label="3D scene presentation"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleChangeSceneMode('floor')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded cursor-pointer transition-colors whitespace-nowrap ${
+                    sceneMode === 'floor'
+                      ? 'bg-slate-900 text-white dark:bg-neutral-700 dark:text-white'
+                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  Campus
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeSceneMode('layers')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded cursor-pointer transition-colors whitespace-nowrap ${
+                    sceneMode === 'layers'
+                      ? 'bg-sky-600 text-white'
+                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  Layer Stack
+                </button>
+              </div>
 
               {/* Walk / Overview Mode Toggle */}
               <div className="inline-flex rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-100 dark:bg-neutral-900 p-0.5">
@@ -765,11 +1115,23 @@ export function Walkthrough3DView({
                 </select>
               )}
 
+              {downNodes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={focusNextDownHost}
+                  title="Jump to next down host"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300 hover:bg-rose-500/25 cursor-pointer tabular-nums whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  Down ({downNodes.length})
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={resetSpawn}
                 title="Reset Spawn Position"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-neutral-800 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-neutral-800 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Reset
@@ -792,6 +1154,57 @@ export function Walkthrough3DView({
               )}
             </button>
           </div>
+
+          {/* Interactive Layer Focus Strip (Layer Stack mode only) */}
+          {sceneMode === 'layers' && layerTiers.length > 0 && (
+            <div
+              className={`px-3 py-1.5 bg-slate-50 dark:bg-neutral-900 flex items-center gap-1.5 flex-wrap text-xs ${
+                dockCollapsed
+                  ? 'rounded-b-xl'
+                  : 'border-b border-slate-200 dark:border-neutral-800'
+              }`}
+            >
+              <span className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-zinc-400 mr-1">
+                Focus Tier
+              </span>
+              <button
+                type="button"
+                onClick={() => handleFocusTier(null)}
+                className={`px-2 py-0.5 rounded font-medium cursor-pointer transition-colors ${
+                  focusedTier === null
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-black'
+                    : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-200 dark:hover:bg-neutral-800'
+                }`}
+              >
+                All Tiers
+              </button>
+              {[...layerTiers].reverse().map((tier) => {
+                const isFocused = focusedTier === tier.index;
+                return (
+                  <button
+                    key={tier.code}
+                    type="button"
+                    onClick={() => handleFocusTier(tier.index)}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-medium cursor-pointer transition-colors ${
+                      isFocused
+                        ? 'bg-slate-900 text-white dark:bg-neutral-700 dark:text-white'
+                        : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-neutral-800'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-xs shrink-0"
+                      style={{ backgroundColor: tier.accent }}
+                      aria-hidden="true"
+                    />
+                    <span>{tier.shortLabel}</span>
+                    <span className="font-mono text-[10.5px] opacity-70 tabular-nums">
+                      {tier.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {!dockCollapsed && (
             <div className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
@@ -851,7 +1264,11 @@ export function Walkthrough3DView({
               )}
 
               <div className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono whitespace-nowrap shrink-0">
-                WASD/Arrows Move · Q/E Turn · Shift Sprint · Space Jump
+                {cameraMode === 'overview'
+                  ? 'WASD/Arrows Move · R/F or Space/C Up/Down · Q/E Orbit · Shift Fast'
+                  : sceneMode === 'layers'
+                    ? 'WASD/Arrows Move · R/F or Space/C Up/Down · Q/E Turn · Shift Fast'
+                    : 'WASD/Arrows Move · Q/E Turn · Shift Sprint · Space Jump'}
               </div>
             </div>
           )}

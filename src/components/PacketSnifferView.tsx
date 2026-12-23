@@ -9,6 +9,7 @@ import {
   GitBranch,
   Pause,
   Play,
+  Radio,
   Search,
   Trash2,
   X,
@@ -17,6 +18,7 @@ import {
 import type {
   LiveCaptureCapability,
   LiveCaptureFilterPreset,
+  NetworkNode,
   TopologyMap,
 } from '../types/network';
 import type {
@@ -46,6 +48,8 @@ interface PacketSnifferViewProps {
   liveHostFilter: string;
   livePortFilter: string;
   liveStatusMessage: string | null;
+  focusNodeId: string | null;
+  displayFilter: string;
   profile: TrafficProfile;
   speedMultiplier: 1 | 3 | 8;
   interfaceId: string;
@@ -55,6 +59,8 @@ interface PacketSnifferViewProps {
   onChangeLivePreset: (preset: LiveCaptureFilterPreset) => void;
   onChangeLiveHostFilter: (host: string) => void;
   onChangeLivePortFilter: (port: string) => void;
+  onChangeDisplayFilter: (expr: string) => void;
+  onFocusNodeForCapture: (node: NetworkNode | null) => void;
   onRefreshLiveCapability: () => void;
   onChangeProfile: (profile: TrafficProfile) => void;
   onChangeSpeed: (speed: 1 | 3 | 8) => void;
@@ -227,6 +233,8 @@ export function PacketSnifferView({
   liveHostFilter,
   livePortFilter,
   liveStatusMessage,
+  focusNodeId,
+  displayFilter,
   profile,
   speedMultiplier,
   interfaceId,
@@ -236,6 +244,8 @@ export function PacketSnifferView({
   onChangeLivePreset,
   onChangeLiveHostFilter,
   onChangeLivePortFilter,
+  onChangeDisplayFilter,
+  onFocusNodeForCapture,
   onRefreshLiveCapability,
   onChangeProfile,
   onChangeSpeed,
@@ -245,7 +255,6 @@ export function PacketSnifferView({
   onClearBuffer,
   onInspectNode,
 }: PacketSnifferViewProps) {
-  const [displayFilter, setDisplayFilter] = useState('');
   const [followedStreamKey, setFollowedStreamKey] = useState<string | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const [selectedPacketId, setSelectedPacketId] = useState<number | null>(null);
@@ -271,6 +280,11 @@ export function PacketSnifferView({
     }
     return lookup;
   }, [map.nodes]);
+
+  const focusedNode = useMemo(
+    () => (focusNodeId ? map.nodes.find((n) => n.id === focusNodeId) ?? null : null),
+    [focusNodeId, map.nodes]
+  );
 
   const filteredPackets = useMemo(() => {
     return packets.filter((pkt) => {
@@ -526,6 +540,33 @@ export function PacketSnifferView({
       <section className="shrink-0 bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-lg p-2 flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
+            {map.nodes.length > 0 && (
+              <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                <span className="font-medium text-slate-700 dark:text-zinc-300">Target Host</span>
+                <select
+                  aria-label="Target host for packet capture"
+                  value={focusNodeId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    if (!nextId) {
+                      onFocusNodeForCapture(null);
+                      return;
+                    }
+                    const found = map.nodes.find((n) => n.id === nextId) ?? null;
+                    onFocusNodeForCapture(found);
+                  }}
+                  className="px-2 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 max-w-[220px] focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                >
+                  <option value="">All Map Hosts ({map.nodes.length})</option>
+                  {map.nodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.hostname} ({n.ip})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             {captureSource === 'simulated' ? (
               <>
                 <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
@@ -667,7 +708,7 @@ export function PacketSnifferView({
             <input
               type="text"
               value={displayFilter}
-              onChange={(e) => setDisplayFilter(e.target.value)}
+              onChange={(e) => onChangeDisplayFilter(e.target.value)}
               placeholder="Display filter: tcp && port == 443 || dns || ip.addr == 10.10.0.1 || tcp.flags == SYN || alert"
               aria-label="Wireshark-style packet display filter"
               className="w-full pl-7 pr-7 py-1 text-[11px] font-mono rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-cyan-500"
@@ -675,7 +716,7 @@ export function PacketSnifferView({
             {displayFilter && (
               <button
                 type="button"
-                onClick={() => setDisplayFilter('')}
+                onClick={() => onChangeDisplayFilter('')}
                 aria-label="Clear display filter"
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-200 cursor-pointer"
               >
@@ -691,7 +732,7 @@ export function PacketSnifferView({
                 <button
                   key={preset.label}
                   type="button"
-                  onClick={() => setDisplayFilter(preset.expr)}
+                  onClick={() => onChangeDisplayFilter(preset.expr)}
                   className={`px-2 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
                     active
                       ? 'border-cyan-500 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300'
@@ -704,6 +745,34 @@ export function PacketSnifferView({
             })}
           </div>
         </div>
+
+        {focusedNode && (
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[11px]">
+            <span className="font-mono text-cyan-800 dark:text-cyan-300 truncate inline-flex items-center gap-1.5">
+              <Radio className="w-3 h-3 shrink-0" />
+              Capturing host: {focusedNode.hostname} ({focusedNode.ip})
+              {captureSource === 'live' ? ' · BPF host filter active' : ' · Focused simulated capture'}
+            </span>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onInspectNode(focusedNode.id)}
+                className="text-[11px] font-medium text-cyan-800 dark:text-cyan-300 hover:underline inline-flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+              >
+                Inspect on Map
+                <ArrowUpRight className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onFocusNodeForCapture(null)}
+                className="text-[11px] font-medium text-cyan-800 dark:text-cyan-300 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <X className="w-3 h-3" />
+                Clear Target
+              </button>
+            </div>
+          </div>
+        )}
 
         {followedStreamKey && (
           <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[11px]">
@@ -840,8 +909,8 @@ export function PacketSnifferView({
                   key={row.protocol}
                   type="button"
                   onClick={() =>
-                    setDisplayFilter((curr) =>
-                      curr.toLowerCase() === `proto == ${row.protocol.toLowerCase()}`
+                    onChangeDisplayFilter(
+                      displayFilter.toLowerCase() === `proto == ${row.protocol.toLowerCase()}`
                         ? ''
                         : `proto == ${row.protocol}`
                     )
@@ -888,7 +957,7 @@ export function PacketSnifferView({
                   <button
                     key={t.key}
                     type="button"
-                    onClick={() => setDisplayFilter(`ip.src == ${srcIp} && ip.dst == ${dstIp}`)}
+                    onClick={() => onChangeDisplayFilter(`ip.src == ${srcIp} && ip.dst == ${dstIp}`)}
                     className="w-full py-1 px-1 flex items-center justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-neutral-900/70 rounded transition-colors cursor-pointer"
                   >
                     <div className="min-w-0">
@@ -973,7 +1042,7 @@ export function PacketSnifferView({
                   <button
                     type="button"
                     onClick={() => {
-                      setDisplayFilter('');
+                      onChangeDisplayFilter('');
                       setFollowedStreamKey(null);
                     }}
                     className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-neutral-800 text-slate-700 dark:text-zinc-200 cursor-pointer"
