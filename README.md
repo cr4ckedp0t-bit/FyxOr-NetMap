@@ -14,20 +14,25 @@ FyxOr NetMap is built to stay slim, fast, and single-runtime: no Postgres, no In
 
 ## Screenshots
 
-### Interactive 2D Topology Canvas
-![FyxOr NetMap 2D Topology Canvas](docs/screenshots/topology-2d.png)
+### 2D Blueprint Radial Canvas (100-Node Default)
+![FyxOr NetMap 100-Node 2D Blueprint Radial Topology](docs/screenshots/topology-2d-radial-100.png)
 
-### 3D Layer Stack & Campus Walk (Three.js)
-Switch in one click from the **2D Blueprint Radial** canvas into the **4-Tier 3D Layer Stack**—an interactive glass blueprint tower that separates your infrastructure by architectural tier with vertical fiber trunks, tier spotlighting, synchronized flashing down-host beacons, a cinematic **Showcase Tour**, and one-click **Snapshot PNG** / `.glb` / standalone `.html` export:
+### 3D Layer Stack (4-Tier Interactive Glass Blueprint)
+Switch in one click from the **2D Blueprint Radial** canvas into the **4-Tier 3D Layer Stack**—an interactive glass blueprint tower separating your infrastructure by architectural tier with vertical fiber trunks, tier spotlighting, synchronized flashing down-host beacons, a cinematic **Showcase Tour**, and one-click **Snapshot PNG** / `.glb` / standalone `.html` export:
+
+![FyxOr NetMap 4-Tier 3D Layer Stack](docs/screenshots/layer-stack-3d.png)
 
 | Tier | Role Group | Mapped Devices |
 | :--- | :--- | :--- |
-| **T3 · Edge** | Perimeter & WAN | Cloud Gateways, Firewalls, VPN Concentrators |
-| **T2 · Core** | Routing & Switching | Core Routers, L2/L3 Distribution Switches, Inter-Tier Trunks |
-| **T1 · Compute** | Infrastructure & Data | Servers, Databases, NAS/Storage, Containers |
-| **T0 · Access** | Endpoints & Wireless | Workstations, Laptops, Phones, Access Points, Printers, IoT |
+| **L4 · Edge** | Perimeter & WAN | Cloud Gateways, Firewalls, VPN Concentrators |
+| **L3 · Core** | Routing & Switching | Core Routers, L2/L3 Distribution Switches, Inter-Tier Trunks |
+| **L2 · Compute** | Infrastructure & Data | Servers, Databases, NAS/Storage, Containers |
+| **L1 · Endpoints** | Access & Wireless | Workstations, Laptops, Phones, Access Points, Printers, IoT |
 
-![FyxOr NetMap 3D Walkthrough](docs/screenshots/walkthrough-3d.png)
+### 3D Campus Walk, 30-Day Metrics & SNMPv3 Discovery
+| 3D Campus Walk (First-Person & Flyover) | 2D Circuit Topology View |
+| :---: | :---: |
+| ![FyxOr NetMap 3D Campus Walk](docs/screenshots/walkthrough-3d.png) | ![FyxOr NetMap 2D Circuit Topology](docs/screenshots/topology-2d.png) |
 
 | 30-Day Bandwidth, Latency & CPU/RAM History | SNMPv3 (USM) · LLDP · CDP Switch Discovery |
 | :---: | :---: |

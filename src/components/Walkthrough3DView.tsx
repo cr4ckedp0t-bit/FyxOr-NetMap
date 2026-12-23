@@ -1111,7 +1111,7 @@ export function Walkthrough3DView({
       </div>
 
       {/* Collapsible Bottom Control Dock (opaque dark/light solid backing, centered along bottom edge) */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(96vw,980px)]">
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(96vw,1180px)]">
         <div className="rounded-xl border border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl">
           <div
             className={`flex items-center justify-between gap-3 px-3 py-2 ${
@@ -1230,7 +1230,7 @@ export function Walkthrough3DView({
                   onChange={(e) => {
                     if (e.target.value) focusHost(e.target.value);
                   }}
-                  className="text-xs rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-zinc-200 px-2.5 py-1.5 max-w-[200px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+                  className="text-xs rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-zinc-200 px-2.5 py-1.5 max-w-[165px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
                 >
                   <option value="">Walk to Host…</option>
                   {map.nodes.map((n) => (
