@@ -10,6 +10,7 @@ import {
   Radar,
   Radio,
   Server,
+  Tv,
   Upload,
 } from 'lucide-react';
 import type { PresentationStyle } from './TopologyCanvas';
@@ -17,7 +18,7 @@ import type { ThreeSceneMode } from '../three/buildTopologyWorld';
 
 declare const __APP_VERSION__: string;
 
-const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.7.0';
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.7.2';
 
 export type WorkspaceView = 'topology' | 'walkthrough' | 'monitor' | 'packets' | 'inventory' | 'discover' | 'import';
 
@@ -29,6 +30,7 @@ interface TopBarProps {
   onSelectTopology2D: (style: PresentationStyle) => void;
   onSelectTopology3D: (mode: ThreeSceneMode) => void;
   onOpenExport: () => void;
+  onEnterKiosk: () => void;
   monitoringEnabled?: boolean;
   monitorIssueCount?: number;
   packetCaptureActive?: boolean;
@@ -42,6 +44,7 @@ export function TopBar({
   onSelectTopology2D,
   onSelectTopology3D,
   onOpenExport,
+  onEnterKiosk,
   monitoringEnabled = false,
   monitorIssueCount = 0,
   packetCaptureActive = false,
@@ -475,7 +478,19 @@ export function TopBar({
         </div>
       </nav>
 
-      <div className="shrink-0">
+      <div className="shrink-0 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setOpenMenu(null);
+            onEnterKiosk();
+          }}
+          title="Launch frameless Kiosk / Wallboard mode (?kiosk=1)"
+          className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+        >
+          <Tv className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+          Wallboard
+        </button>
         <button
           type="button"
           onClick={onOpenExport}

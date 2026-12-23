@@ -43,6 +43,10 @@ export interface ServicePort {
   monitored?: boolean;
   checkMode?: ServiceCheckMode;
   httpStatus?: number | null;
+  tlsDaysRemaining?: number | null;
+  tlsExpiresAt?: string | null;
+  tlsIssuer?: string;
+  tlsSubject?: string;
   latencyHistory?: number[];
   uptimeChecks?: number;
   uptimeSuccesses?: number;
@@ -149,6 +153,23 @@ export interface CapabilitiesResponse {
   interfaces: LocalInterfaceInfo[];
 }
 
+export interface ReadinessResponse {
+  version: string;
+  cloudRuntime: boolean;
+  nodeVersion: string;
+  nodeVulnerable26: boolean;
+  checks: {
+    lanScanEnabled: boolean;
+    liveCaptureReady: boolean;
+    liveCaptureReason?: string;
+    authEnabled: boolean;
+    httpsEnabled: boolean;
+    daemonEnabled: boolean;
+    savedMapCount: number;
+  };
+  detectedInterfaces: LocalInterfaceInfo[];
+}
+
 export interface LanDiscoveredHost {
   ip: string;
   hostname: string;
@@ -223,6 +244,10 @@ export interface MonitorPortResult {
   latencyMs: number | null;
   checkMode?: ServiceCheckMode;
   httpStatus?: number | null;
+  tlsDaysRemaining?: number | null;
+  tlsExpiresAt?: string | null;
+  tlsIssuer?: string;
+  tlsSubject?: string;
   error?: string;
 }
 
@@ -268,6 +293,7 @@ export interface BackgroundMonitorConfig {
   intervalSec: 15 | 30 | 60 | 300;
   defaultThresholdMs: number;
   alertOnRecovery: boolean;
+  tlsCertWarnDays?: number;
 }
 
 export interface DaemonStatusSnapshot {

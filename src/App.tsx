@@ -17,6 +17,7 @@ import { applyTopologyLayout, resolveChipOverlaps } from './utils/layouts';
 import { TopBar, type WorkspaceView } from './components/TopBar';
 import { TopologyCanvas, type PresentationStyle } from './components/TopologyCanvas';
 import { HostInspector } from './components/HostInspector';
+import { KioskOverlay, type KioskStage } from './components/KioskOverlay';
 import type { ThreeSceneMode } from './three/buildTopologyWorld';
 
 const Walkthrough3DView = lazy(() =>
@@ -238,7 +239,99 @@ export default function App() {
   const [passcodeInput, setPasscodeInput] = useState<string>('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+  const [kioskMode, setKioskMode] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = (params.get('kiosk') ?? '').trim().toLowerCase();
+      return raw === '1' || raw === 'true' || raw === 'yes';
+    } catch {
+      return false;
+    }
+  });
+  const [kioskStage, setKioskStage] = useState<KioskStage>('blueprint');
+  const [kioskAutoCycle, setKioskAutoCycle] = useState<boolean>(true);
+  const [kioskCycleSec, setKioskCycleSec] = useState<number>(() => {
+    try {
+      const raw = Number(new URLSearchParams(window.location.search).get('rotate'));
+      if (raw === 15 || raw === 20 || raw === 30 || raw === 60) return raw;
+    } catch {
+      // ignore invalid query params
+    }
+    return 20;
+  });
   const serverHydratedRef = useRef(false);
+
+  const applyKioskStage = useCallback((nextStage: KioskStage) => {
+    setKioskStage(nextStage);
+    if (nextStage === 'blueprint') {
+      setTopologyPresentation('blueprint');
+      setActiveView('topology');
+    } else if (nextStage === 'layers') {
+      setThreeSceneMode('layers');
+      setActiveView('walkthrough');
+    } else {
+      setActiveView('monitor');
+    }
+  }, []);
+
+  const handleEnterKiosk = useCallback(() => {
+    setSelectedNodeId(null);
+    setSelectedLinkId(null);
+    setWalkthroughInspectorOpen(false);
+    setShowAddHost(false);
+    setShowExport(false);
+    setKioskMode(true);
+    setKioskAutoCycle(true);
+    applyKioskStage(
+      activeView === 'walkthrough' && threeSceneMode === 'layers'
+        ? 'layers'
+        : activeView === 'monitor'
+          ? 'monitor'
+          : 'blueprint'
+    );
+  }, [activeView, threeSceneMode, applyKioskStage]);
+
+  const handleExitKiosk = useCallback(() => {
+    setKioskMode(false);
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!kioskMode) return;
+    applyKioskStage(kioskStage);
+  }, [kioskMode, kioskStage, applyKioskStage]);
+
+  useEffect(() => {
+    if (!kioskMode || !kioskAutoCycle) return;
+    const order: KioskStage[] = ['blueprint', 'layers', 'monitor'];
+    const timer = window.setInterval(() => {
+      setKioskStage((prev) => {
+        const idx = order.indexOf(prev);
+        return order[(idx + 1) % order.length];
+      });
+    }, kioskCycleSec * 1000);
+    return () => window.clearInterval(timer);
+  }, [kioskMode, kioskAutoCycle, kioskCycleSec]);
+
+  useEffect(() => {
+    if (!kioskMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleExitKiosk();
+      } else if (
+        e.key === ' ' &&
+        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement)
+      ) {
+        e.preventDefault();
+        setKioskAutoCycle((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [kioskMode, handleExitKiosk]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -671,7 +764,8 @@ export default function App() {
     nodes: NetworkNode[],
     links: NetworkLink[],
     mode: 'merge' | 'new',
-    mapTitle?: string
+    mapTitle?: string,
+    options?: { enableDaemon?: boolean }
   ) => {
     if (mode === 'new') {
       const cappedNodes = nodes.slice(0, COMMUNITY_MAX_NODES);
@@ -692,8 +786,41 @@ export default function App() {
         nodes: laidOutNodes,
         links: cappedLinks,
       };
-      setMaps((prev) => [...prev, newMap]);
+      const nextMaps = [...maps, newMap];
+      setMaps(nextMaps);
       setActiveMapId(newMap.id);
+
+      if (options?.enableDaemon) {
+        const nextBg: BackgroundMonitorConfig = {
+          ...backgroundMonitor,
+          enabled: true,
+          mapId: newMap.id,
+        };
+        setBackgroundMonitor(nextBg);
+        void (async () => {
+          try {
+            const res = await apiFetch('/api/workspace', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                maps: nextMaps,
+                activeMapId: newMap.id,
+                backgroundMonitor: nextBg,
+                alertChannels,
+              }),
+            });
+            if (res.ok) {
+              const data = (await res.json()) as ServerWorkspaceResponse;
+              setBackgroundMonitor(data.backgroundMonitor);
+              setDaemonStatus(data.daemonStatus);
+              setDaemonEvents(data.daemonEvents ?? []);
+              if (data.updatedAt) setServerSyncedAt(data.updatedAt);
+            }
+          } catch {
+            // Will retry on next workspace sync
+          }
+        })();
+      }
     } else {
       const remaining = Math.max(0, COMMUNITY_MAX_NODES - activeMap.nodes.length);
       if (remaining === 0) {
@@ -795,24 +922,27 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-slate-50 dark:bg-black text-slate-900 dark:text-zinc-100">
-      <TopBar
-        activeView={activeView}
-        topologyPresentation={topologyPresentation}
-        threeSceneMode={threeSceneMode}
-        onSelectView={setActiveView}
-        onSelectTopology2D={(style) => {
-          setTopologyPresentation(style);
-          setActiveView('topology');
-        }}
-        onSelectTopology3D={(mode) => {
-          setThreeSceneMode(mode);
-          setActiveView('walkthrough');
-        }}
-        onOpenExport={() => setShowExport(true)}
-        monitoringEnabled={monitor.config.enabled}
-        monitorIssueCount={monitorIssueCount}
-        packetCaptureActive={packetSniffer.capturing}
-      />
+      {!kioskMode && (
+        <TopBar
+          activeView={activeView}
+          topologyPresentation={topologyPresentation}
+          threeSceneMode={threeSceneMode}
+          onSelectView={setActiveView}
+          onSelectTopology2D={(style) => {
+            setTopologyPresentation(style);
+            setActiveView('topology');
+          }}
+          onSelectTopology3D={(mode) => {
+            setThreeSceneMode(mode);
+            setActiveView('walkthrough');
+          }}
+          onOpenExport={() => setShowExport(true)}
+          onEnterKiosk={handleEnterKiosk}
+          monitoringEnabled={monitor.config.enabled}
+          monitorIssueCount={monitorIssueCount}
+          packetCaptureActive={packetSniffer.capturing}
+        />
+      )}
 
       {scaleLimitNotice && (
         <div className="px-4 py-2 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
@@ -866,9 +996,10 @@ export default function App() {
                 setThreeSceneMode('layers');
                 setActiveView('walkthrough');
               }}
+              kioskMode={kioskMode}
             />
 
-            {(selectedNode || selectedLink) && (
+            {!kioskMode && (selectedNode || selectedLink) && (
               <HostInspector
                 node={selectedNode}
                 link={selectedLink}
@@ -933,10 +1064,11 @@ export default function App() {
                 }}
                 sceneMode={threeSceneMode}
                 onChangeSceneMode={setThreeSceneMode}
+                kioskMode={kioskMode}
               />
             </Suspense>
 
-            {walkthroughInspectorOpen && selectedNode && (
+            {!kioskMode && walkthroughInspectorOpen && selectedNode && (
               <HostInspector
                 node={selectedNode}
                 link={null}
@@ -1098,6 +1230,7 @@ export default function App() {
             <DiscoveryView
               existingNodes={activeMap.nodes}
               onCommitDiscovered={handleCommitNodesAndLinks}
+              onJumpToMonitor={() => setActiveView('monitor')}
             />
           </Suspense>
         )}
@@ -1175,6 +1308,19 @@ export default function App() {
             </button>
           </form>
         </div>
+      )}
+
+      {kioskMode && (
+        <KioskOverlay
+          map={activeMap}
+          stage={kioskStage}
+          autoCycle={kioskAutoCycle}
+          cycleSec={kioskCycleSec}
+          onSelectStage={applyKioskStage}
+          onToggleAutoCycle={() => setKioskAutoCycle((prev) => !prev)}
+          onChangeCycleSec={setKioskCycleSec}
+          onExit={handleExitKiosk}
+        />
       )}
 
       <OfflineBanner />

@@ -1725,7 +1725,30 @@ function readJsonBody(req) {
     req.on('end', () => {
       clearTimeout(timer);
       try {
-        const raw = Buffer.concat(chunks).toString('utf8');
+        const buf = Buffer.concat(chunks);
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        for (let i = 0; i < buf.length; i += 1) {
+          const b = buf[i];
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (b === 0x5c) escaped = true;
+            else if (b === 0x22) inString = false;
+            continue;
+          }
+          if (b === 0x22) inString = true;
+          else if (b === 0x7b || b === 0x5b) {
+            depth += 1;
+            if (depth > 16) {
+              reject(new Error('JSON nesting depth exceeds maximum allowed'));
+              return;
+            }
+          } else if (b === 0x7d || b === 0x5d) {
+            if (depth > 0) depth -= 1;
+          }
+        }
+        const raw = buf.toString('utf8');
         const parsed = raw ? JSON.parse(raw) : {};
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           reject(new Error('Request body must be a JSON object'));

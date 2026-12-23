@@ -155,6 +155,16 @@ export function sanitizeImportedTopology(
         typeof sObj.httpStatus === 'number' && Number.isInteger(sObj.httpStatus) && sObj.httpStatus >= 100 && sObj.httpStatus <= 599
           ? sObj.httpStatus
           : undefined;
+      const tlsDaysRemaining =
+        typeof sObj.tlsDaysRemaining === 'number' &&
+        Number.isFinite(sObj.tlsDaysRemaining) &&
+        sObj.tlsDaysRemaining >= -3650 &&
+        sObj.tlsDaysRemaining <= 36500
+          ? Math.trunc(sObj.tlsDaysRemaining)
+          : undefined;
+      const tlsExpiresAt = cleanText(sObj.tlsExpiresAt, 48) || undefined;
+      const tlsIssuer = cleanText(sObj.tlsIssuer, 80) || undefined;
+      const tlsSubject = cleanText(sObj.tlsSubject, 80) || undefined;
       const svcLatencyHistory = Array.isArray(sObj.latencyHistory)
         ? sObj.latencyHistory
             .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0)
@@ -181,6 +191,10 @@ export function sanitizeImportedTopology(
         monitored: typeof sObj.monitored === 'boolean' ? sObj.monitored : undefined,
         checkMode,
         httpStatus,
+        tlsDaysRemaining,
+        tlsExpiresAt,
+        tlsIssuer,
+        tlsSubject,
         latencyHistory: svcLatencyHistory,
         uptimeChecks: svcUptimeChecks,
         uptimeSuccesses: svcUptimeSuccesses,

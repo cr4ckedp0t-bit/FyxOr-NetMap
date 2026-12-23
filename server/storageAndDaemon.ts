@@ -39,6 +39,7 @@ export interface BackgroundMonitorConfig {
   intervalSec: 15 | 30 | 60 | 300;
   defaultThresholdMs: number;
   alertOnRecovery: boolean;
+  tlsCertWarnDays: number;
 }
 
 export interface StoredSnmpTelemetryConfig {
@@ -142,11 +143,25 @@ export interface DaemonProbeTarget {
   degradedThresholdMs: number;
 }
 
+export interface DaemonPortOutcome {
+  port: number;
+  open: boolean;
+  latencyMs: number | null;
+  checkMode: 'tcp' | 'http' | 'https';
+  httpStatus: number | null;
+  tlsDaysRemaining?: number | null;
+  tlsExpiresAt?: string | null;
+  tlsIssuer?: string;
+  tlsSubject?: string;
+  error?: string;
+}
+
 export interface DaemonProbeOutcome {
   id: string;
   reachable: boolean;
   status: 'up' | 'degraded' | 'down' | 'unknown';
   latencyMs: number | null;
+  portResults?: DaemonPortOutcome[];
   error?: string;
   skippedReason?: string;
 }
@@ -166,6 +181,7 @@ const DEFAULT_BG_CONFIG: BackgroundMonitorConfig = {
   intervalSec: 60,
   defaultThresholdMs: 50,
   alertOnRecovery: true,
+  tlsCertWarnDays: 14,
 };
 
 const DEFAULT_SNMP_TELEMETRY_CONFIG: StoredSnmpTelemetryConfig = {
@@ -341,12 +357,18 @@ function sanitizeBackgroundConfig(raw: unknown): BackgroundMonitorConfig {
       ? Math.round(thresholdRaw)
       : 50;
   const rawMapId = typeof obj.mapId === 'string' && obj.mapId.trim() ? obj.mapId.trim().slice(0, 80) : null;
+  const certWarnRaw = Number(obj.tlsCertWarnDays);
+  const tlsCertWarnDays =
+    Number.isFinite(certWarnRaw) && certWarnRaw >= 1 && certWarnRaw <= 90
+      ? Math.round(certWarnRaw)
+      : 14;
   return {
     enabled: Boolean(obj.enabled),
     mapId: rawMapId && !isDangerousKey(rawMapId) ? rawMapId : null,
     intervalSec,
     defaultThresholdMs,
     alertOnRecovery: obj.alertOnRecovery !== false,
+    tlsCertWarnDays,
   };
 }
 
@@ -1086,8 +1108,24 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
       const targets: DaemonProbeTarget[] = monitoredNodes.map((n) => {
         const services = Array.isArray(n.services) ? n.services.filter((s) => s.monitored !== false).slice(0, 6) : [];
         const ports = services.length > 0 ? services.map((s) => Number(s.port)).filter((p) => p >= 1 && p <= 65535) : [22, 53, 80, 443, 8080];
-        const httpPorts = services.filter((s) => s.checkMode === 'http').map((s) => Number(s.port));
-        const httpsPorts = services.filter((s) => s.checkMode === 'https').map((s) => Number(s.port));
+        const httpPorts = services
+          .filter((s) => {
+            if (s.checkMode === 'http') return true;
+            if (s.checkMode) return false;
+            const p = Number(s.port);
+            const name = String(s.service || '').toLowerCase();
+            return p === 80 || p === 8080 || name === 'http';
+          })
+          .map((s) => Number(s.port));
+        const httpsPorts = services
+          .filter((s) => {
+            if (s.checkMode === 'https') return true;
+            if (s.checkMode) return false;
+            const p = Number(s.port);
+            const name = String(s.service || '').toLowerCase();
+            return p === 443 || p === 8443 || p === 9443 || name.includes('https');
+          })
+          .map((s) => Number(s.port));
         const safeIp = typeof n.ip === 'string' ? n.ip.trim() : '';
         const safeHost = typeof n.hostname === 'string' ? n.hostname.trim() : '';
         return {
@@ -1107,6 +1145,7 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
       const outcomeMap = new Map(outcomes.map((o) => [o.id, o]));
       const nowIso = new Date().toISOString();
       const newEvents: StoredMonitorEvent[] = [];
+      const certWarnDays = cfg.tlsCertWarnDays ?? 14;
 
       for (const node of targetMap.nodes) {
         const res = outcomeMap.get(node.id);
@@ -1131,6 +1170,39 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
         node.lastChecked = nowIso;
         node.lastError = res.reachable ? undefined : res.error || 'Unreachable';
 
+        const portResultMap = new Map((res.portResults ?? []).map((pr) => [pr.port, pr]));
+        const httpIssues: string[] = [];
+        const certAlerts: Array<{ severity: 'critical' | 'warning'; message: string }> = [];
+
+        if (Array.isArray(node.services) && portResultMap.size > 0) {
+          for (const svc of node.services) {
+            const pr = portResultMap.get(Number(svc.port));
+            if (!pr) continue;
+            svc.state = pr.open ? 'open' : 'closed';
+            svc.latencyMs = pr.open ? pr.latencyMs : null;
+            svc.httpStatus = pr.httpStatus;
+            if (typeof pr.tlsDaysRemaining === 'number') {
+              svc.tlsDaysRemaining = pr.tlsDaysRemaining;
+              svc.tlsExpiresAt = pr.tlsExpiresAt ?? null;
+              svc.tlsIssuer = pr.tlsIssuer;
+              svc.tlsSubject = pr.tlsSubject;
+            }
+            svc.lastChecked = nowIso;
+            if (pr.open && typeof pr.httpStatus === 'number' && pr.httpStatus >= 400) {
+              httpIssues.push(`HTTP ${pr.httpStatus} on port ${svc.port}`);
+            }
+            if (pr.open && typeof pr.tlsDaysRemaining === 'number' && pr.tlsDaysRemaining <= certWarnDays) {
+              const expired = pr.tlsDaysRemaining <= 0;
+              certAlerts.push({
+                severity: expired || pr.tlsDaysRemaining <= 7 ? 'critical' : 'warning',
+                message: expired
+                  ? `TLS certificate EXPIRED (${Math.abs(pr.tlsDaysRemaining)}d ago) on port ${svc.port}${pr.tlsIssuer ? ` · ${pr.tlsIssuer}` : ''}`
+                  : `TLS certificate expires in ${pr.tlsDaysRemaining}d on port ${svc.port}${pr.tlsIssuer ? ` · ${pr.tlsIssuer}` : ''}`,
+              });
+            }
+          }
+        }
+
         if (prevStatus !== nextStatus && prevStatus !== 'unknown') {
           const severity: StoredMonitorEvent['severity'] =
             nextStatus === 'down'
@@ -1138,28 +1210,51 @@ export class WorkspaceStoreAndDaemon implements IWorkspaceStore {
               : nextStatus === 'degraded'
                 ? 'warning'
                 : 'resolved';
-          if (severity === 'resolved' && !cfg.alertOnRecovery) continue;
+          if (severity === 'resolved' && !cfg.alertOnRecovery) {
+            // Skip recovery alert when disabled
+          } else {
+            const degradedDetail =
+              httpIssues.length > 0
+                ? httpIssues.join(', ')
+                : `latency elevated (${res.latencyMs ?? '?'} ms)`;
+            const evt: StoredMonitorEvent = {
+              id: `daemon-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              mapId: targetMap.id,
+              nodeId: node.id,
+              hostname: node.hostname,
+              ip: node.ip,
+              timestamp: nowIso,
+              severity,
+              previousStatus: prevStatus,
+              nextStatus,
+              latencyMs: res.latencyMs,
+              message:
+                nextStatus === 'down'
+                  ? `Background monitor: host unreachable (${res.error || 'timeout'})`
+                  : nextStatus === 'degraded'
+                    ? `Background monitor: ${degradedDetail}`
+                    : `Background monitor: host recovered (${res.latencyMs ?? '?'} ms)`,
+              source: 'daemon',
+            };
+            newEvents.push(evt);
+          }
+        }
 
-          const evt: StoredMonitorEvent = {
-            id: `daemon-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        for (const alert of certAlerts) {
+          newEvents.push({
+            id: `daemon-tls-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             mapId: targetMap.id,
             nodeId: node.id,
             hostname: node.hostname,
             ip: node.ip,
             timestamp: nowIso,
-            severity,
+            severity: alert.severity,
             previousStatus: prevStatus,
             nextStatus,
             latencyMs: res.latencyMs,
-            message:
-              nextStatus === 'down'
-                ? `Background monitor: host unreachable (${res.error || 'timeout'})`
-                : nextStatus === 'degraded'
-                  ? `Background monitor: latency elevated (${res.latencyMs ?? '?'} ms)`
-                  : `Background monitor: host recovered (${res.latencyMs ?? '?'} ms)`,
+            message: alert.message,
             source: 'daemon',
-          };
-          newEvents.push(evt);
+          });
         }
       }
 

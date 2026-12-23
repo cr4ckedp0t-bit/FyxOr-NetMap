@@ -180,6 +180,7 @@ const SEVERITY_LABELS: Record<MonitorSeverity, string> = {
 function isServiceHealthy(svc: ServicePort): boolean {
   if (svc.state !== 'open') return false;
   if (typeof svc.httpStatus === 'number' && svc.httpStatus >= 400) return false;
+  if (typeof svc.tlsDaysRemaining === 'number' && svc.tlsDaysRemaining <= 0) return false;
   return true;
 }
 
@@ -920,7 +921,7 @@ export function MonitorView({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">
                     <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-zinc-200 cursor-pointer">
                       <input
                         type="checkbox"
@@ -981,6 +982,24 @@ export function MonitorView({
                         }
                         className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
                       />
+                    </label>
+
+                    <label className="text-xs text-slate-600 dark:text-zinc-400 flex flex-col gap-1">
+                      <span>TLS Cert Alert Window</span>
+                      <select
+                        value={draftBg.tlsCertWarnDays ?? 14}
+                        onChange={(e) =>
+                          setDraftBg((prev) => ({
+                            ...prev,
+                            tlsCertWarnDays: Number(e.target.value) || 14,
+                          }))
+                        }
+                        className="h-8 px-2 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                      >
+                        <option value={7}>≤ 7 days</option>
+                        <option value={14}>≤ 14 days</option>
+                        <option value={30}>≤ 30 days</option>
+                      </select>
                     </label>
                   </div>
 
@@ -1605,22 +1624,40 @@ export function MonitorView({
                               {node.ip}
                             </div>
                           </td>
-                          <td
-                            className={`px-3 font-medium whitespace-nowrap ${
-                              healthy
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : svc.state === 'open'
-                                  ? 'text-amber-700 dark:text-amber-400'
-                                  : 'text-red-700 dark:text-red-400'
-                            }`}
-                          >
-                            {svc.state === 'open'
-                              ? typeof svc.httpStatus === 'number'
-                                ? `HTTP ${svc.httpStatus}`
-                                : 'Open'
-                              : svc.state === 'filtered'
-                                ? 'Filtered'
-                                : 'Closed'}
+                          <td className="px-3 whitespace-nowrap">
+                            <div
+                              className={`font-medium ${
+                                healthy
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : svc.state === 'open'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-red-700 dark:text-red-400'
+                              }`}
+                            >
+                              {svc.state === 'open'
+                                ? typeof svc.httpStatus === 'number'
+                                  ? `HTTP ${svc.httpStatus}`
+                                  : 'Open'
+                                : svc.state === 'filtered'
+                                  ? 'Filtered'
+                                  : 'Closed'}
+                            </div>
+                            {typeof svc.tlsDaysRemaining === 'number' && (
+                              <div
+                                title={`TLS cert${svc.tlsIssuer ? ` (${svc.tlsIssuer})` : ''}${svc.tlsExpiresAt ? ` expires ${new Date(svc.tlsExpiresAt).toLocaleDateString()}` : ''}`}
+                                className={`font-mono tabular-nums text-[10px] ${
+                                  svc.tlsDaysRemaining <= 0
+                                    ? 'text-red-600 dark:text-red-400 font-semibold'
+                                    : svc.tlsDaysRemaining <= 14
+                                      ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                      : 'text-slate-500 dark:text-zinc-400'
+                                }`}
+                              >
+                                {svc.tlsDaysRemaining <= 0
+                                  ? 'TLS Expired'
+                                  : `TLS ${svc.tlsDaysRemaining}d`}
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 text-right font-mono tabular-nums text-slate-800 dark:text-zinc-200">
                             {svc.latencyMs !== null && svc.latencyMs !== undefined

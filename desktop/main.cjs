@@ -134,6 +134,11 @@ async function startLocalServer(port) {
     NODE_ENV: 'production',
     HOST: '127.0.0.1',
     PORT: String(port),
+    FYXOR_ALLOW_LOCAL_SCAN: '1',
+    FYXOR_HTTPS_CERT: '',
+    FYXOR_HTTPS_KEY: '',
+    FYXOR_HTTPS_CA: '',
+    FYXOR_HTTPS_REDIRECT_PORT: '',
   };
 
   if (fs.existsSync(compiledServer)) {

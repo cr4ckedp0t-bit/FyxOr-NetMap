@@ -239,13 +239,41 @@ function simulatePreviewProbe(
           ? 503
           : 200
         : null;
+    let tlsDaysRemaining: number | null | undefined;
+    let tlsExpiresAt: string | null | undefined;
+    let tlsIssuer: string | undefined;
+    if (isOpen && mode === 'https') {
+      if (typeof svc?.tlsDaysRemaining === 'number') {
+        tlsDaysRemaining = svc.tlsDaysRemaining;
+        tlsExpiresAt = svc.tlsExpiresAt ?? new Date(Date.now() + svc.tlsDaysRemaining * 86_400_000).toISOString();
+        tlsIssuer = svc.tlsIssuer ?? "Let's Encrypt";
+      } else {
+        let hash = 0;
+        for (let i = 0; i < node.id.length; i += 1) {
+          hash = (hash * 31 + node.id.charCodeAt(i)) & 0xffff;
+        }
+        const mod = hash % 19;
+        tlsDaysRemaining = mod === 0 ? 6 : mod === 1 ? 12 : 42 + (hash % 180);
+        tlsExpiresAt = new Date(Date.now() + tlsDaysRemaining * 86_400_000).toISOString();
+        tlsIssuer = mod % 3 === 0 ? "Let's Encrypt" : 'Internal CA';
+      }
+    }
     return {
       port,
       open: isOpen,
       latencyMs: svcLatency,
       checkMode: mode,
       httpStatus,
-      error: !isOpen ? 'Connection refused' : httpStatus && httpStatus >= 400 ? `HTTP ${httpStatus}` : undefined,
+      tlsDaysRemaining,
+      tlsExpiresAt,
+      tlsIssuer,
+      error: !isOpen
+        ? 'Connection refused'
+        : httpStatus && httpStatus >= 400
+          ? `HTTP ${httpStatus}`
+          : typeof tlsDaysRemaining === 'number' && tlsDaysRemaining <= 0
+            ? 'TLS cert expired'
+            : undefined,
     };
   });
 
@@ -401,10 +429,21 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
               ? 'closed'
               : svc.state;
           const httpStatus = pr?.httpStatus ?? null;
+          const tlsDaysRemaining =
+            typeof pr?.tlsDaysRemaining === 'number' ? pr.tlsDaysRemaining : svc.tlsDaysRemaining;
+          const tlsExpiresAt =
+            pr?.tlsExpiresAt !== undefined ? pr.tlsExpiresAt : svc.tlsExpiresAt;
+          const tlsIssuer = pr?.tlsIssuer ?? svc.tlsIssuer;
+          const tlsSubject = pr?.tlsSubject ?? svc.tlsSubject;
           const isHttpError = isOpen && typeof httpStatus === 'number' && httpStatus >= 400;
-          const isHealthy = isOpen && !isHttpError;
+          const isCertExpired = isOpen && typeof tlsDaysRemaining === 'number' && tlsDaysRemaining <= 0;
+          const isHealthy = isOpen && !isHttpError && !isCertExpired;
+          const wasCertExpired =
+            typeof svc.tlsDaysRemaining === 'number' && svc.tlsDaysRemaining <= 0;
           const wasHealthy =
-            svc.state === 'open' && (typeof svc.httpStatus !== 'number' || svc.httpStatus < 400);
+            svc.state === 'open' &&
+            (typeof svc.httpStatus !== 'number' || svc.httpStatus < 400) &&
+            !wasCertExpired;
 
           if (cfg.serviceMonitoringEnabled && cfg.alertOnPortChange && (svc.uptimeChecks ?? 0) > 0) {
             if (wasHealthy && !isHealthy) {
@@ -417,13 +456,15 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
                 servicePort: svc.port,
                 serviceName: svc.service,
                 timestamp: checkedAt,
-                severity: isOpen ? 'warning' : 'critical',
+                severity: isCertExpired || !isOpen ? 'critical' : 'warning',
                 previousStatus: prevStatus,
                 nextStatus,
                 latencyMs: pr?.latencyMs ?? res.latencyMs,
-                message: isHttpError
-                  ? `Service ${svc.service} (${svc.port}/${svc.protocol}) returned HTTP ${httpStatus}`
-                  : `Service ${svc.service} (${svc.port}/${svc.protocol}) stopped responding`,
+                message: isCertExpired
+                  ? `TLS certificate EXPIRED on ${svc.service} (${svc.port}/${svc.protocol})`
+                  : isHttpError
+                    ? `Service ${svc.service} (${svc.port}/${svc.protocol}) returned HTTP ${httpStatus}`
+                    : `Service ${svc.service} (${svc.port}/${svc.protocol}) stopped responding`,
                 simulated: res.simulated,
               });
             } else if (!wasHealthy && isHealthy) {
@@ -453,6 +494,34 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
             }
           }
 
+          if (
+            cfg.serviceMonitoringEnabled &&
+            isOpen &&
+            typeof pr?.tlsDaysRemaining === 'number' &&
+            pr.tlsDaysRemaining <= 14 &&
+            (typeof svc.tlsDaysRemaining !== 'number' || svc.tlsDaysRemaining > 14)
+          ) {
+            newEvents.push({
+              id: `evt-tls-${Date.now()}-${svc.port}-${Math.random().toString(36).slice(2, 6)}`,
+              mapId: mapSnapshot.id,
+              nodeId: node.id,
+              hostname: node.hostname,
+              ip: node.ip,
+              servicePort: svc.port,
+              serviceName: svc.service,
+              timestamp: checkedAt,
+              severity: pr.tlsDaysRemaining <= 7 ? 'critical' : 'warning',
+              previousStatus: prevStatus,
+              nextStatus,
+              latencyMs: pr.latencyMs ?? res.latencyMs,
+              message:
+                pr.tlsDaysRemaining <= 0
+                  ? `TLS certificate EXPIRED (${Math.abs(pr.tlsDaysRemaining)}d ago) on port ${svc.port}${tlsIssuer ? ` · ${tlsIssuer}` : ''}`
+                  : `TLS certificate expires in ${pr.tlsDaysRemaining}d on port ${svc.port}${tlsIssuer ? ` · ${tlsIssuer}` : ''}`,
+              simulated: res.simulated,
+            });
+          }
+
           if (!cfg.serviceMonitoringEnabled) {
             return { ...svc, state: nextSvcState };
           }
@@ -470,6 +539,10 @@ export function useNetworkMonitor({ activeMap, onUpdateNodesBatch }: UseNetworkM
             state: nextSvcState,
             latencyMs: svcLatency,
             httpStatus,
+            tlsDaysRemaining,
+            tlsExpiresAt,
+            tlsIssuer,
+            tlsSubject,
             latencyHistory: nextSvcHistory,
             uptimeChecks: prevSvcChecks + 1,
             uptimeSuccesses: prevSvcSuccesses + (isHealthy ? 1 : 0),

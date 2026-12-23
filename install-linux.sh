@@ -2,16 +2,26 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_DIR="${HOME}/.local/bin"
-APPS_DIR="${HOME}/.local/share/applications"
-ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
+RUN_USER="${SUDO_USER:-$(id -un)}"
+RUN_GROUP="$(id -gn "${RUN_USER}" 2>/dev/null || echo "${RUN_USER}")"
+TARGET_HOME="$(getent passwd "${RUN_USER}" 2>/dev/null | cut -d: -f6 || true)"
+if [ -z "${TARGET_HOME}" ]; then
+  TARGET_HOME="${HOME}"
+fi
+BIN_DIR="${TARGET_HOME}/.local/bin"
+APPS_DIR="${TARGET_HOME}/.local/share/applications"
+ICON_DIR="${TARGET_HOME}/.local/share/icons/hicolor/512x512/apps"
 PORT="${FYXOR_PORT:-34710}"
 WITH_ELECTRON=0
 WITH_HTTPS=0
 SERVER_MODE=0
 FORCE_REBUILD=0
 CLI_ADMIN_PASSWORD="${FYXOR_ADMIN_PASSWORD:-}"
-CERT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/fyxor-netmap/certs"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  CERT_DIR="${TARGET_HOME}/.config/fyxor-netmap/certs"
+else
+  CERT_DIR="${XDG_CONFIG_HOME:-${TARGET_HOME}/.config}/fyxor-netmap/certs"
+fi
 CERT_FILE=""
 KEY_FILE=""
 
@@ -22,11 +32,11 @@ while [ $# -gt 0 ]; do
     --server|--headless) SERVER_MODE=1; shift ;;
     --rebuild) FORCE_REBUILD=1; shift ;;
     --port)
-      PORT="${2:-}"
-      if [ -z "${PORT}" ]; then
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
         echo "Error: --port requires a port number." >&2
         exit 1
       fi
+      PORT="$2"
       shift 2
       ;;
     --port=*)
@@ -34,7 +44,11 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --password)
-      CLI_ADMIN_PASSWORD="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --password requires a password value." >&2
+        exit 1
+      fi
+      CLI_ADMIN_PASSWORD="$2"
       shift 2
       ;;
     --password=*)
@@ -65,20 +79,46 @@ if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || [ "${PORT}" -lt 1 ] || [ "${PORT}" -gt 65535
 fi
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Error: Node.js 20+ (22+ recommended) is required."
-  echo "Install Node.js from https://nodejs.org/ or your distro package manager, then re-run."
+  echo "Error: Node.js 18.19+ (22 LTS recommended) is required." >&2
+  echo "Install Node.js from https://nodejs.org/ or your distro package manager, then re-run." >&2
   exit 1
 fi
 
 if ! command -v npm >/dev/null 2>&1; then
-  echo "Error: npm is required."
+  echo "Error: npm is required." >&2
   exit 1
+fi
+
+NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+NODE_MINOR=$(node -p "process.versions.node.split('.')[1]")
+NODE_PATCH=$(node -p "process.versions.node.split('.')[2]")
+
+if [ "${NODE_MAJOR}" -lt 18 ] || { [ "${NODE_MAJOR}" -eq 18 ] && [ "${NODE_MINOR}" -lt 19 ]; }; then
+  echo "Error: FyxOr NetMap requires Node.js 18.19+ (found $(node -v))." >&2
+  echo "Install Node 22 LTS on Ubuntu/Debian:" >&2
+  echo "  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs" >&2
+  exit 1
+fi
+
+if [ "${NODE_MAJOR}" -eq 26 ] && { [ "${NODE_MINOR}" -lt 15 ] || { [ "${NODE_MINOR}" -eq 15 ] && [ "${NODE_PATCH}" -lt 1 ]; }; }; then
+  echo "Warning: Detected Node.js $(node -v), which is affected by CVE-2026-143945. Upgrade to Node 26.15.1+ or Node 22 LTS." >&2
 fi
 
 echo "==> Checking FyxOr NetMap dependencies & build in ${APP_DIR}..."
 cd "${APP_DIR}"
 export npm_config_legacy_peer_deps=true
 export npm_config_engine_strict=false
+
+has_newer_source() {
+  local ref="$1"
+  local dir
+  for dir in "${APP_DIR}/src" "${APP_DIR}/server"; do
+    if [ -d "${dir}" ] && [ -n "$(find "${dir}" -type f -newer "${ref}" -print -quit 2>/dev/null || true)" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 NEEDS_BUILD=0
 if [ "${FORCE_REBUILD}" -eq 1 ] || [ ! -f "${APP_DIR}/dist/index.html" ] || [ ! -f "${APP_DIR}/dist/server.mjs" ]; then
@@ -87,27 +127,33 @@ elif [ -f "${APP_DIR}/server.ts" ] && [ "${APP_DIR}/server.ts" -nt "${APP_DIR}/d
   NEEDS_BUILD=1
 elif [ -f "${APP_DIR}/package.json" ] && [ "${APP_DIR}/package.json" -nt "${APP_DIR}/dist/server.mjs" ]; then
   NEEDS_BUILD=1
-elif [ -d "${APP_DIR}/src" ] && [ -n "$(find "${APP_DIR}/src" "${APP_DIR}/server" -type f -newer "${APP_DIR}/dist/server.mjs" 2>/dev/null | head -n 1)" ]; then
+elif has_newer_source "${APP_DIR}/dist/server.mjs"; then
   NEEDS_BUILD=1
 fi
 
 if [ "${NEEDS_BUILD}" -eq 1 ]; then
-  NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
-  NODE_MINOR=$(node -p "process.versions.node.split('.')[1]")
-  if [ "${NODE_MAJOR}" -lt 20 ] || { [ "${NODE_MAJOR}" -eq 20 ] && [ "${NODE_MINOR}" -lt 12 ]; }; then
-    echo "Error: Building from source requires Node.js 20.12+ (found $(node -v))." >&2
-    echo "Tip for older hardware running Node 18:" >&2
+  NODE_CAN_BUILD=0
+  if [ "${NODE_MAJOR}" -gt 22 ] || { [ "${NODE_MAJOR}" -eq 22 ] && [ "${NODE_MINOR}" -ge 12 ]; } || { [ "${NODE_MAJOR}" -eq 20 ] && [ "${NODE_MINOR}" -ge 19 ]; }; then
+    NODE_CAN_BUILD=1
+  fi
+  if [ "${NODE_CAN_BUILD}" -ne 1 ]; then
+    echo "Error: Building from source requires Node.js 20.19+ or 22.12+ (found $(node -v))." >&2
+    echo "Tip for older hardware running Node 18.19+:" >&2
     echo "  Download the pre-built fyxor-netmap-vX.Y.Z-linux.tar.gz from GitHub Releases" >&2
-    echo "  and run './install-linux.sh --server --https' (no build step needed on Node 18.19+)." >&2
-    echo "Or install Node 20 LTS on Ubuntu/Debian:" >&2
-    echo "  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs" >&2
+    echo "  and run './install-linux.sh --server --https' (no Vite build needed on Node 18.19+)." >&2
+    echo "Or install Node 22 LTS on Ubuntu/Debian:" >&2
+    echo "  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs" >&2
     exit 1
   fi
   echo "==> Source changes detected (or missing dist/); installing dependencies & rebuilding..."
   npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
   npm run build
 else
-  npm install --omit=dev --no-audit --no-fund
+  npm install --omit=dev --no-audit --no-fund || npm install --omit=dev --legacy-peer-deps --no-audit --no-fund
+fi
+
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  chown -R "${RUN_USER}:${RUN_GROUP}" "${APP_DIR}/dist" "${APP_DIR}/node_modules" 2>/dev/null || true
 fi
 
 if [ "${WITH_ELECTRON}" -eq 1 ]; then
@@ -207,9 +253,9 @@ if [ "${WITH_HTTPS}" -eq 1 ]; then
     HOST_SHORT=$(hostname -s 2>/dev/null || hostname || echo "fyxor-netmap")
     SAN_ENTRIES="DNS:localhost,DNS:${HOST_SHORT},DNS:${HOST_SHORT}.local,IP:127.0.0.1,IP:::1"
     for ip in $(hostname -I 2>/dev/null || true); do
-      case "${ip}" in
-        *.*.*.*) SAN_ENTRIES="${SAN_ENTRIES},IP:${ip}" ;;
-      esac
+      if [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "${ip}" != "127.0.0.1" ]; then
+        SAN_ENTRIES="${SAN_ENTRIES},IP:${ip}"
+      fi
     done
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
       -sha256 -days 825 -nodes \
@@ -224,11 +270,18 @@ if [ "${WITH_HTTPS}" -eq 1 ]; then
   else
     echo "==> Reusing existing TLS certificate in ${CERT_DIR}"
   fi
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+    chown -R "${RUN_USER}:${RUN_GROUP}" "${CERT_DIR}" 2>/dev/null || true
+  fi
 fi
 
 mkdir -p "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}"
 
-cp "${APP_DIR}/public/pwa-512x512.png" "${ICON_DIR}/fyxor-netmap.png"
+if [ -f "${APP_DIR}/public/pwa-512x512.png" ]; then
+  cp "${APP_DIR}/public/pwa-512x512.png" "${ICON_DIR}/fyxor-netmap.png"
+elif [ -f "${APP_DIR}/dist/pwa-512x512.png" ]; then
+  cp "${APP_DIR}/dist/pwa-512x512.png" "${ICON_DIR}/fyxor-netmap.png"
+fi
 
 SCHEME="http"
 if [ "${WITH_HTTPS}" -eq 1 ]; then
@@ -370,6 +423,11 @@ StartupNotify=true
 StartupWMClass=FyxOr NetMap
 EOF
 
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  chown "${RUN_USER}:${RUN_GROUP}" "${BIN_DIR}/fyxor-netmap" "${APPS_DIR}/fyxor-netmap.desktop" 2>/dev/null || true
+  chown "${RUN_USER}:${RUN_GROUP}" "${ICON_DIR}/fyxor-netmap.png" 2>/dev/null || true
+fi
+
 if command -v pkill >/dev/null 2>&1; then
   pkill -f "${APP_DIR}/(dist/server\\.mjs|server\\.ts)" >/dev/null 2>&1 || true
 fi
@@ -380,8 +438,6 @@ fi
 
 if [ "${SERVER_MODE}" -eq 1 ]; then
   NODE_BIN=$(command -v node)
-  RUN_USER="${SUDO_USER:-$(id -un)}"
-  RUN_GROUP="$(id -gn "${RUN_USER}" 2>/dev/null || echo "${RUN_USER}")"
   ENV_FILE="${APP_DIR}/.env"
 
   # Ensure .env exists (seeded from .env.example if present) and configure FYXOR_ADMIN_PASSWORD
@@ -478,8 +534,9 @@ Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=${PORT}
 Environment=FYXOR_ALLOW_LOCAL_SCAN=true
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ${TLS_ENV_LINES}
-ExecStart=${NODE_BIN} ${APP_DIR}/dist/server.mjs
+ExecStart="${NODE_BIN}" "${APP_DIR}/dist/server.mjs"
 Restart=on-failure
 RestartSec=3
 # Grant minimal packet-capture capabilities so live NIC tcpdump works under systemd hardening
@@ -522,7 +579,7 @@ SVCEOF
     exit 1
   fi
 
-  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.7.0")
+  LIVE_VERSION=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(String(d.version||'unknown'));" 2>/dev/null || echo "2.7.2")
   LIVE_AUTH=$(printf '%s' "${HEALTH_JSON}" | node -e "const d=JSON.parse(require('node:fs').readFileSync(0,'utf8'));process.stdout.write(d.authRequired?'ENABLED':'DISABLED');" 2>/dev/null || echo "UNKNOWN")
   TCPDUMP_STATUS="not installed (run: sudo apt-get install -y tcpdump)"
   if command -v tcpdump >/dev/null 2>&1; then
@@ -540,7 +597,7 @@ SVCEOF
   fi
 else
   echo ""
-  echo "FyxOr NetMap v2.7.0 installed successfully!"
+  echo "FyxOr NetMap v2.7.2 installed successfully!"
   echo "  - Run from terminal: ${BIN_DIR}/fyxor-netmap"
   echo "  - Or launch 'FyxOr NetMap' from your Linux application menu."
   if [ "${WITH_HTTPS}" -eq 1 ]; then

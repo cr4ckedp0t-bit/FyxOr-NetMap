@@ -40,6 +40,7 @@ interface Walkthrough3DViewProps {
   onDeleteMap: (mapId: string) => void;
   onSelectNode: (nodeId: string | null) => void;
   onToggleInspector: (open?: boolean) => void;
+  kioskMode?: boolean;
 }
 
 type CameraMode = 'walk' | 'overview';
@@ -73,6 +74,7 @@ export function Walkthrough3DView({
   onDeleteMap,
   onSelectNode,
   onToggleInspector,
+  kioskMode = false,
 }: Walkthrough3DViewProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [internalSceneMode, setInternalSceneMode] = useState<ThreeSceneMode>(controlledSceneMode ?? 'floor');
@@ -97,7 +99,18 @@ export function Walkthrough3DView({
   const showcaseActiveRef = useRef(false);
   showcaseActiveRef.current = showcaseActive;
 
+  const holdAutoRotateRef = useRef(false);
+
   const snapshotFnRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (kioskMode && sceneMode === 'layers') {
+      setCameraMode('overview');
+      setShowcaseActive(true);
+    } else if (!kioskMode) {
+      setShowcaseActive(false);
+    }
+  }, [kioskMode, sceneMode]);
 
   // Sync camera mode smoothly when controlled sceneMode switches from the TopBar dropdown
   const prevSceneModePropRef = useRef<ThreeSceneMode>(sceneMode);
@@ -222,38 +235,107 @@ export function Walkthrough3DView({
     snapshotFnRef.current?.();
   };
 
-  // Automatic tier spotlight cycle while Showcase Tour is active in 3D Layer Stack
+  // Automatic tier spotlight cycle while Showcase Tour is active in 3D Layer Stack.
+  // In Kiosk / Wallboard mode, each tier performs a brief close-up glide onto its
+  // upright elevation label plaque before pulling back to reveal the full tier.
   useEffect(() => {
-    if (!showcaseActive || sceneMode !== 'layers' || layerTiers.length === 0) return;
+    if (!showcaseActive || sceneMode !== 'layers' || layerTiers.length === 0) {
+      holdAutoRotateRef.current = false;
+      return;
+    }
+
     const sequence: Array<number | null> = [null, ...[...layerTiers].reverse().map((t) => t.index)];
     let step = 0;
-    const timer = window.setInterval(() => {
-      if (!showcaseActiveRef.current || cameraModeRef.current !== 'overview') return;
+    let timerId: number | null = null;
+    let cancelled = false;
+
+    const schedule = (delayMs: number, fn: () => void) => {
+      timerId = window.setTimeout(() => {
+        if (!cancelled) fn();
+      }, delayMs);
+    };
+
+    const runStep = () => {
+      if (!showcaseActiveRef.current || cameraModeRef.current !== 'overview') {
+        schedule(1000, runStep);
+        return;
+      }
+
       step = (step + 1) % sequence.length;
       const tierIdx = sequence[step];
       const world = worldRef.current;
-      if (!world) return;
+      if (!world) {
+        schedule(1000, runStep);
+        return;
+      }
+
       setFocusedTier(tierIdx);
       world.setFocusedTier(tierIdx);
+
       if (tierIdx === null) {
+        holdAutoRotateRef.current = false;
         orbitGlideRef.current.target.copy(world.overviewTarget);
         orbitGlideRef.current.camPos.copy(world.overviewCameraPos);
         orbitGlideRef.current.active = true;
-      } else {
-        const tier = world.layerTiers.find((t) => t.index === tierIdx);
-        if (tier) {
-          orbitGlideRef.current.target.set(0, tier.y + 1.4, 0);
-          orbitGlideRef.current.camPos.set(
-            tier.slabW * 0.56,
-            tier.y + 7.4,
-            Math.max(tier.slabW, tier.slabD) * 0.78
-          );
-          orbitGlideRef.current.active = true;
-        }
+        schedule(kioskMode ? 3200 : 4500, runStep);
+        return;
       }
-    }, 4500);
-    return () => window.clearInterval(timer);
-  }, [showcaseActive, sceneMode, layerTiers]);
+
+      const tier = world.layerTiers.find((t) => t.index === tierIdx);
+      if (!tier) {
+        schedule(1000, runStep);
+        return;
+      }
+
+      const glideToFullTier = () => {
+        holdAutoRotateRef.current = false;
+        orbitGlideRef.current.target.set(0, tier.y + 1.4, 0);
+        orbitGlideRef.current.camPos.set(
+          tier.slabW * 0.56,
+          tier.y + 7.4,
+          Math.max(tier.slabW, tier.slabD) * 0.78
+        );
+        orbitGlideRef.current.active = true;
+      };
+
+      if (kioskMode) {
+        // Phase 1: Momentarily zoom squarely onto the upright layer elevation label plaque
+        const plaqueAngle = 0.26;
+        const px = -tier.slabW / 2 - 3.15;
+        const py = tier.y + 0.75;
+        const pz = tier.slabD / 2 - 0.55;
+        const closeDist = 5.4;
+
+        holdAutoRotateRef.current = true;
+        orbitGlideRef.current.target.set(px, py, pz);
+        orbitGlideRef.current.camPos.set(
+          px + Math.sin(plaqueAngle) * closeDist,
+          py + 0.35,
+          pz + Math.cos(plaqueAngle) * closeDist
+        );
+        orbitGlideRef.current.active = true;
+
+        // Phase 2: Pull back smoothly to show the full tier with gentle turntable orbit
+        schedule(1850, () => {
+          if (!showcaseActiveRef.current || cameraModeRef.current !== 'overview') return;
+          glideToFullTier();
+          schedule(3600, runStep);
+        });
+      } else {
+        glideToFullTier();
+        schedule(4500, runStep);
+      }
+    };
+
+    // Start promptly in Kiosk mode after a brief full-stack establishing beat
+    schedule(kioskMode ? 1600 : 4500, runStep);
+
+    return () => {
+      cancelled = true;
+      holdAutoRotateRef.current = false;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [showcaseActive, sceneMode, layerTiers, kioskMode]);
 
   const handleFocusTier = (tierIndex: number | null) => {
     setShowcaseActive(false);
@@ -987,7 +1069,7 @@ export function Walkthrough3DView({
             glide.active = false;
           }
         }
-        orbit.autoRotate = showcaseActiveRef.current && !glide.active;
+        orbit.autoRotate = showcaseActiveRef.current && !glide.active && !holdAutoRotateRef.current;
         orbit.update();
       }
 
@@ -1084,6 +1166,7 @@ export function Walkthrough3DView({
       )}
 
       {/* Minimal Top-Left Scene Badge (opaque backing, no backdrop-filter, no pulsing dot) */}
+      {!kioskMode && (
       <div className="absolute top-3 left-3 z-10 flex items-center gap-2 rounded-lg border border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 px-3 py-1.5 shadow-md">
         <Compass className="w-4 h-4 text-cyan-500 shrink-0" />
         <div className="text-xs tabular-nums">
@@ -1109,8 +1192,10 @@ export function Walkthrough3DView({
             : 'Orbit Flyover'}
         </span>
       </div>
+      )}
 
       {/* Collapsible Bottom Control Dock (opaque dark/light solid backing, centered along bottom edge) */}
+      {!kioskMode && (
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(96vw,1180px)]">
         <div className="rounded-xl border border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl">
           <div
@@ -1400,6 +1485,7 @@ export function Walkthrough3DView({
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

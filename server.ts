@@ -2244,6 +2244,10 @@ function probeMonitorHttp(
   latencyMs: number | null;
   checkMode: 'http' | 'https';
   httpStatus: number | null;
+  tlsDaysRemaining?: number | null;
+  tlsExpiresAt?: string | null;
+  tlsIssuer?: string;
+  tlsSubject?: string;
   error?: string;
 }> {
   const checkMode: 'http' | 'https' = useHttps ? 'https' : 'http';
@@ -2268,7 +2272,13 @@ function probeMonitorHttp(
       open: boolean,
       alive: boolean,
       httpStatus: number | null,
-      error?: string
+      error?: string,
+      tlsMeta?: {
+        tlsDaysRemaining: number | null;
+        tlsExpiresAt: string | null;
+        tlsIssuer?: string;
+        tlsSubject?: string;
+      }
     ) => {
       if (settled) return;
       settled = true;
@@ -2282,6 +2292,7 @@ function probeMonitorHttp(
         latencyMs: alive ? rounded : null,
         checkMode,
         httpStatus,
+        ...(tlsMeta ?? {}),
         error,
       });
     };
@@ -2308,12 +2319,54 @@ function probeMonitorHttp(
     const transport = useHttps ? https : http;
     const req = transport.request(reqOpts, (resp) => {
       const code = typeof resp.statusCode === 'number' ? resp.statusCode : null;
+      let tlsMeta:
+        | {
+            tlsDaysRemaining: number | null;
+            tlsExpiresAt: string | null;
+            tlsIssuer?: string;
+            tlsSubject?: string;
+          }
+        | undefined;
+      if (useHttps) {
+        try {
+          const tlsSocket = resp.socket as tls.TLSSocket | undefined;
+          const cert = tlsSocket && typeof tlsSocket.getPeerCertificate === 'function'
+            ? tlsSocket.getPeerCertificate()
+            : null;
+          if (cert && typeof cert.valid_to === 'string' && cert.valid_to) {
+            const parsedExpiry = Date.parse(cert.valid_to);
+            if (Number.isFinite(parsedExpiry)) {
+              const daysRemaining = Math.floor((parsedExpiry - Date.now()) / 86_400_000);
+              const issuerRaw =
+                typeof cert.issuer?.O === 'string'
+                  ? cert.issuer.O
+                  : typeof cert.issuer?.CN === 'string'
+                    ? cert.issuer.CN
+                    : undefined;
+              const subjectRaw = typeof cert.subject?.CN === 'string' ? cert.subject.CN : undefined;
+              tlsMeta = {
+                tlsDaysRemaining: daysRemaining,
+                tlsExpiresAt: new Date(parsedExpiry).toISOString(),
+                tlsIssuer: issuerRaw ? issuerRaw.replace(/[\r\n\x00-\x1f]/g, ' ').trim().slice(0, 80) : undefined,
+                tlsSubject: subjectRaw ? subjectRaw.replace(/[\r\n\x00-\x1f]/g, ' ').trim().slice(0, 80) : undefined,
+              };
+            }
+          }
+        } catch {
+          // Ignore certificate inspection failure on non-standard TLS sockets
+        }
+      }
       resp.resume();
+      const certExpiredError =
+        tlsMeta && typeof tlsMeta.tlsDaysRemaining === 'number' && tlsMeta.tlsDaysRemaining <= 0
+          ? 'TLS cert expired'
+          : undefined;
       finish(
         true,
         true,
         code,
-        code !== null && code >= 400 ? `HTTP ${code}` : undefined
+        code !== null && code >= 400 ? `HTTP ${code}` : certExpiredError,
+        tlsMeta
       );
     });
     reqRef = req;
@@ -2361,14 +2414,54 @@ async function loadTlsConfig(): Promise<https.ServerOptions | null> {
   };
 }
 
+function assertSafeJsonNesting(buf: Buffer, maxDepth: number): void {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (b === 0x5c) {
+        escaped = true;
+      } else if (b === 0x22) {
+        inString = false;
+      }
+      continue;
+    }
+    if (b === 0x22) {
+      inString = true;
+    } else if (b === 0x7b || b === 0x5b) {
+      depth += 1;
+      if (depth > maxDepth) {
+        const err = new Error('JSON nesting depth exceeds maximum allowed.') as Error & {
+          status?: number;
+          type?: string;
+        };
+        err.status = 400;
+        err.type = 'json.depth.exceeded';
+        throw err;
+      }
+    } else if (b === 0x7d || b === 0x5d) {
+      if (depth > 0) depth -= 1;
+    }
+  }
+}
+
+function isVulnerableNode26JsonRuntime(versionStr: string): boolean {
+  const parts = versionStr.split('.').map((p) => Number.parseInt(p, 10));
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return false;
+  const [major, minor, patch] = parts;
+  return major === 26 && (minor < 15 || (minor === 15 && patch < 1));
+}
+
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
   const tlsOptions = await loadTlsConfig();
   const tlsEnabled = Boolean(tlsOptions);
   const httpServer = tlsOptions ? https.createServer(tlsOptions, app) : http.createServer(app);
-  app.use('/api/workspace', express.json({ limit: '2mb' }));
-  app.use(express.json({ limit: '64kb' }));
 
   // Lightweight gzip compression for JSON API & static text assets (skips SSE & binary downloads)
   app.use((req, res, next) => {
@@ -2514,6 +2607,29 @@ async function createServer() {
     next();
   });
 
+  // Parse JSON strictly AFTER cross-site origin & admin auth checks, with pre-parse nesting guards
+  app.use(
+    '/api/auth/login',
+    express.json({
+      limit: '4kb',
+      verify: (_req, _res, buf) => assertSafeJsonNesting(buf, 8),
+    })
+  );
+  app.use(
+    '/api/workspace',
+    express.json({
+      limit: '2mb',
+      verify: (_req, _res, buf) => assertSafeJsonNesting(buf, 32),
+    })
+  );
+  app.use(
+    '/api',
+    express.json({
+      limit: '64kb',
+      verify: (_req, _res, buf) => assertSafeJsonNesting(buf, 24),
+    })
+  );
+
   const metricsStore: IMetricsStore = new MetricsHistoryStore(isCloudRuntime);
   await metricsStore.init();
 
@@ -2532,7 +2648,16 @@ async function createServer() {
             if (httpsSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, true, timeoutMs);
             if (httpSet.has(port)) return probeMonitorHttp(resolved.ip, resolved.hostname, port, false, timeoutMs);
             const tcp = await probeMonitorPort(resolved.ip, port, timeoutMs);
-            return { ...tcp, httpStatus: null as number | null };
+            return {
+              ...tcp,
+              checkMode: 'tcp' as const,
+              httpStatus: null as number | null,
+              tlsDaysRemaining: undefined as number | null | undefined,
+              tlsExpiresAt: undefined as string | null | undefined,
+              tlsIssuer: undefined as string | undefined,
+              tlsSubject: undefined as string | undefined,
+              error: undefined as string | undefined,
+            };
           })
         );
         const alive = checks.filter((c) => c.alive && c.latencyMs !== null);
@@ -2541,12 +2666,32 @@ async function createServer() {
           ? Math.round(Math.min(...alive.map((c) => c.latencyMs as number)) * 10) / 10
           : null;
         const hasHttpFail = checks.some((c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400);
+        const hasCertExpired = checks.some(
+          (c) => c.open && typeof c.tlsDaysRemaining === 'number' && c.tlsDaysRemaining <= 0
+        );
         const status: DaemonProbeOutcome['status'] = !reachable
           ? 'down'
-          : hasHttpFail || (latencyMs !== null && latencyMs > t.degradedThresholdMs)
+          : hasHttpFail || hasCertExpired || (latencyMs !== null && latencyMs > t.degradedThresholdMs)
             ? 'degraded'
             : 'up';
-        return { id: t.id, reachable, status, latencyMs };
+        return {
+          id: t.id,
+          reachable,
+          status,
+          latencyMs,
+          portResults: checks.map((c) => ({
+            port: c.port,
+            open: c.open,
+            latencyMs: c.open ? c.latencyMs : null,
+            checkMode: c.checkMode,
+            httpStatus: c.httpStatus,
+            tlsDaysRemaining: c.tlsDaysRemaining,
+            tlsExpiresAt: c.tlsExpiresAt,
+            tlsIssuer: c.tlsIssuer,
+            tlsSubject: c.tlsSubject,
+            error: c.error,
+          })),
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Probe failed';
         const isCloudPrivate = /private|loopback|reserved|cloud server/i.test(msg);
@@ -2580,7 +2725,7 @@ async function createServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: '2.7.0',
+      version: '2.7.2',
       edition: COMMUNITY_EDITION_LIMITS.edition,
       limits: COMMUNITY_EDITION_LIMITS,
       pollerMode: discoveryPoller.mode,
@@ -2670,6 +2815,37 @@ async function createServer() {
       localLanScan: permitted,
       hostname: permitted ? os.hostname() : undefined,
       interfaces: permitted ? getLocalInterfaces() : [],
+    });
+  });
+
+  app.get('/api/readiness', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cloud = isCloudRuntime();
+    const lanScanEnabled = isLocalScanPermitted(req);
+    const wsState = workspaceStore.getState();
+    const captureCap = cloud
+      ? { available: false, canCapture: false, reason: 'Live NIC capture runs on self-hosted Linux/Docker hosts.' }
+      : await probeLiveCaptureCapability(false).catch(() => ({
+          available: false,
+          canCapture: false,
+          reason: 'Unable to probe tcpdump capability.',
+        }));
+
+    res.json({
+      version: '2.7.2',
+      cloudRuntime: cloud,
+      nodeVersion: process.versions.node,
+      nodeVulnerable26: isVulnerableNode26JsonRuntime(process.versions.node),
+      checks: {
+        lanScanEnabled,
+        liveCaptureReady: Boolean(captureCap.canCapture),
+        liveCaptureReason: captureCap.reason,
+        authEnabled: ADMIN_AUTH_ENABLED,
+        httpsEnabled: tlsEnabled,
+        daemonEnabled: Boolean(wsState.backgroundMonitor?.enabled),
+        savedMapCount: wsState.maps.length,
+      },
+      detectedInterfaces: lanScanEnabled ? getLocalInterfaces() : [],
     });
   });
 
@@ -2917,9 +3093,12 @@ async function createServer() {
     };
 
     const items = await resolveBundleItems();
-    if (items.length === 0) {
+    if (items.length === 0 || !items.includes('install-linux.sh')) {
       releaseSlot();
-      res.status(404).json({ error: 'Bundle files not found.' });
+      res.status(404).json({
+        error:
+          'Source installer bundle is not included in slim container images. Download the pre-built release archive from GitHub Releases.',
+      });
       return;
     }
 
@@ -3029,8 +3208,11 @@ async function createServer() {
     activeDownloadCount += 1;
     try {
       const items = await resolveBundleItems();
-      if (items.length === 0) {
-        res.status(404).json({ error: 'Bundle files not found.' });
+      if (items.length === 0 || !items.includes('install-linux.sh')) {
+        res.status(404).json({
+          error:
+            'Source bundle is not included in slim container images. Clone the repository or download from GitHub Releases.',
+        });
         return;
       }
 
@@ -3422,6 +3604,10 @@ async function createServer() {
                   ...tcp,
                   checkMode: 'tcp' as const,
                   httpStatus: null as number | null,
+                  tlsDaysRemaining: undefined as number | null | undefined,
+                  tlsExpiresAt: undefined as string | null | undefined,
+                  tlsIssuer: undefined as string | undefined,
+                  tlsSubject: undefined as string | undefined,
                   error: undefined as string | undefined,
                 };
               })
@@ -3440,9 +3626,12 @@ async function createServer() {
             const hasHttpFailure = checks.some(
               (c) => c.open && typeof c.httpStatus === 'number' && c.httpStatus >= 400
             );
+            const hasExpiredCert = checks.some(
+              (c) => c.open && typeof c.tlsDaysRemaining === 'number' && c.tlsDaysRemaining <= 0
+            );
             const status: 'up' | 'degraded' | 'down' = !reachable
               ? 'down'
-              : hasHttpFailure || (latencyMs !== null && latencyMs > thresholdMs)
+              : hasHttpFailure || hasExpiredCert || (latencyMs !== null && latencyMs > thresholdMs)
                 ? 'degraded'
                 : 'up';
 
@@ -3461,6 +3650,10 @@ async function createServer() {
                 latencyMs: c.open ? c.latencyMs : null,
                 checkMode: c.checkMode,
                 httpStatus: c.httpStatus,
+                tlsDaysRemaining: c.tlsDaysRemaining,
+                tlsExpiresAt: c.tlsExpiresAt,
+                tlsIssuer: c.tlsIssuer,
+                tlsSubject: c.tlsSubject,
                 error: c.error,
               })),
             };
@@ -3998,6 +4191,29 @@ async function createServer() {
     }
   });
 
+  const docsDir = path.resolve(ROOT_DIR, 'docs');
+  const hasDocsDir = await fs
+    .stat(docsDir)
+    .then((stat) => stat.isDirectory())
+    .catch(() => false);
+  if (hasDocsDir) {
+    app.get(['/docs', '/docs/', '/linkedin-carousel.html'], (_req: Request, res: Response) => {
+      res.redirect(302, '/docs/linkedin-carousel.html');
+    });
+    app.use(
+      '/docs',
+      express.static(docsDir, {
+        dotfiles: 'deny',
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
+  }
+
   if (process.env.NODE_ENV !== 'production') {
     app.get('/@vite/client', (_req: Request, res: Response) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
@@ -4109,18 +4325,43 @@ export class ErrorOverlay extends BaseHTMLElement {}
     app.use('/api', (_req: Request, res: Response) => {
       res.status(404).json({ error: 'API endpoint not found.' });
     });
+    const distIndex = path.join(distDir, 'index.html');
+    const hasDistIndex = await fs
+      .access(distIndex)
+      .then(() => true)
+      .catch(() => false);
+    if (!hasDistIndex) {
+      console.warn(
+        `[STARTUP WARNING] Missing ${distIndex}. Run "npm run build" before starting in production mode.`
+      );
+    }
     app.get('/{*splat}', (_req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!hasDistIndex) {
+        res.status(503).type('text/plain').send('FyxOr NetMap client bundle missing. Run "npm run build" and restart.');
+        return;
+      }
+      res.sendFile(distIndex);
     });
   }
 
   // Catch JSON parse or unexpected server errors without leaking stack traces
   app.use((err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
     if (res.headersSent) return;
-    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
-      res.status(400).json({ error: 'Invalid JSON request body.' });
-      return;
+    if (err && typeof err === 'object' && 'type' in err) {
+      const errType = (err as { type?: string }).type;
+      if (errType === 'json.depth.exceeded') {
+        res.status(400).json({ error: 'JSON nesting depth exceeds maximum allowed.' });
+        return;
+      }
+      if (errType === 'entity.parse.failed') {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      if (errType === 'entity.too.large') {
+        res.status(413).json({ error: 'Request payload too large.' });
+        return;
+      }
     }
     res.status(500).json({ error: 'Internal server error.' });
   });
@@ -4129,8 +4370,13 @@ export class ErrorOverlay extends BaseHTMLElement {}
     const proto = tlsEnabled ? 'https' : 'http';
     const lanScan = isEnvTruthy(process.env.FYXOR_ALLOW_LOCAL_SCAN) ? 'enabled' : 'loopback-only';
     console.log(
-      `FyxOr NetMap v2.7.0 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
+      `FyxOr NetMap v2.7.2 listening on ${proto}://${BIND_HOST}:${PORT} (auth: ${ADMIN_AUTH_ENABLED ? 'enabled' : 'disabled'}, remote-lan-scan: ${lanScan})`
     );
+    if (isVulnerableNode26JsonRuntime(process.versions.node)) {
+      console.warn(
+        `[SECURITY WARNING] Detected Node.js v${process.versions.node}, which is affected by CVE-2026-143945 (V8 JSON.parse memory corruption). Upgrade to Node.js 26.15.1+ or Node.js 22 LTS immediately.`
+      );
+    }
     const isLoopbackBind = BIND_HOST === '127.0.0.1' || BIND_HOST === '::1' || BIND_HOST === 'localhost';
     if (!isCloudRuntime() && !isLoopbackBind && !ADMIN_AUTH_ENABLED) {
       console.warn(

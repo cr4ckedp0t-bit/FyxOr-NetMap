@@ -2,6 +2,27 @@
 
 All notable changes to **FyxOr NetMap** are documented in this file.
 
+## [2.7.2] - 2026-12-23
+
+### Added
+- **Self-Host Quickstart & Live Readiness Panel**: Added a compact, collapsible readiness strip at the top of **Discover → Local LAN** backed by `GET /api/readiness`, showing live pass/action-needed status for LAN Discovery, `tcpdump` Live Capture (`setcap`), Admin Passcode / HTTPS, and the 24/7 Monitor Daemon with one-click copyable fix commands and Node 26 safety notice.
+- **60-Second Copyable Deploy Commands**: Added segmented **Docker Run**, **Docker Compose**, and **Linux Systemd** deploy commands with one-click Copy buttons inside both the **Discover** onboarding panel and the **Export Map** modal.
+- **One-Click "Scan & Map My LAN Now"**: Self-hosted instances and connected local agents can now run an express subnet scan and open a laid-out **Radial 2D Blueprint** topology map in one click, with an optional toggle to automatically enable 24/7 background monitoring on the newly created map.
+
+## [2.7.1] - 2026-12-23
+
+### Added
+- **TLS Certificate Expiry & HTTP Status Alerts**: HTTPS service probes now inspect peer TLS certificates with zero extra network round-trips, display days-remaining badges (`TLS 61d` / `TLS 12d` / `TLS Expired`) in the Monitor Services table and Host Inspector, and fire configurable daemon and webhook alerts (7, 14, or 30 days before expiry, expired certs, and HTTP 4xx/5xx failures).
+- **Kiosk / Wallboard Mode (`?kiosk=1`)**: Added a frameless **Wallboard** button in the top bar (and `?kiosk=1` / `?rotate=N` URL launch parameters) with a live health + TLS warning status strip, fullscreen toggle, `Space` pause/resume, `Esc` exit, and automatic rotation across **2D Blueprint Radial**, **3D Layer Stack**, and **Monitor** views.
+- **Cinematic 3D Layer-Label Zoom in Wallboard Mode**: In Kiosk 3D Layer Stack view, each tier now glides squarely onto its upright elevation label plaque (`L4 · EDGE`, `L3 · CORE`, `L2 · COMPUTE`, `L1 · ENDPOINTS`) momentarily before pulling back smoothly to showcase the full rotating tier.
+- **3D Layer Stack Showcase & Snapshot Tools**: Added a one-click `3D Stack` launch button from the 2D toolbar, interactive **Showcase Tour**, HUD-free **Snapshot PNG** download, and selectable 3D Layer Stack vs. 3D Campus `.glb` / `.html` export.
+
+### Security
+- **Pre-Parse JSON Nesting Guard & Auth Ordering**: Moved API JSON body parsing strictly after origin and admin passcode checks, added a single-pass pre-parse nesting depth guard (`verify` hook) across all `/api/*` routes before V8 `JSON.parse()` runs, and added a startup warning if launched on an affected Node.js `26.0.0–26.15.0` runtime (CVE-2026-143945).
+
+### Improved
+- **Built-In `/docs` Serving**: The server now serves `/docs/linkedin-carousel.html` and documentation screenshots directly in both development and production modes.
+
 ## [2.7.0] - 2026-12-22
 
 ### Added

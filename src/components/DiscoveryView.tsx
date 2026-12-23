@@ -24,10 +24,21 @@ import {
   PORT_SCAN_PRESETS,
 } from '../utils/lanAgentScript';
 import { DeviceIcon, OS_LABELS, ROLE_LABELS } from './DeviceIcon';
+import { SelfHostQuickstartPanel } from './SelfHostQuickstartPanel';
+
+declare const __APP_VERSION__: string;
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.7.2';
 
 interface DiscoveryViewProps {
   existingNodes?: NetworkNode[];
-  onCommitDiscovered: (nodes: NetworkNode[], links: NetworkLink[], mode: 'merge' | 'new', mapTitle?: string) => void;
+  onCommitDiscovered: (
+    nodes: NetworkNode[],
+    links: NetworkLink[],
+    mode: 'merge' | 'new',
+    mapTitle?: string,
+    options?: { enableDaemon?: boolean }
+  ) => void;
+  onJumpToMonitor?: () => void;
 }
 
 type DiscoveryTab = 'local_lan' | 'snmp_l2' | 'public_dns';
@@ -41,7 +52,11 @@ function isPrivateOrLocalTarget(target: string): boolean {
   return clean === 'localhost' || clean.endsWith('.local') || clean.endsWith('.lan');
 }
 
-export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: DiscoveryViewProps) {
+export function DiscoveryView({
+  existingNodes = [],
+  onCommitDiscovered,
+  onJumpToMonitor,
+}: DiscoveryViewProps) {
   const [tab, setTab] = useState<DiscoveryTab>('local_lan');
 
   // Local LAN scanner state
@@ -52,6 +67,8 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
   const [lanPortPreset, setLanPortPreset] = useState<string>('extended');
   const [customLanPortSpec, setCustomLanPortSpec] = useState('1-2048,3306,5432,8000-9500');
   const [lanScanning, setLanScanning] = useState(false);
+  const [quickMapping, setQuickMapping] = useState(false);
+  const [quickMapError, setQuickMapError] = useState<string | null>(null);
   const [scanningElapsedSec, setScanningElapsedSec] = useState(0);
   const [lanError, setLanError] = useState<string | null>(null);
   const [capabilitiesHint, setCapabilitiesHint] = useState<string | null>(null);
@@ -230,6 +247,68 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
           : 'Could not reach the local LAN scanner. Make sure fyxor-lan-agent.mjs is running.'
       );
     } finally {
+      setLanScanning(false);
+    }
+  };
+
+  const runQuickMapLan = async (enableDaemon: boolean) => {
+    const cleanCidr = cidrInput.trim();
+    if (!cleanCidr) return;
+    const fastSpec = PORT_SCAN_PRESETS.find((p) => p.id === 'well_known')?.spec ?? '1-1024';
+    setLanScanning(true);
+    setQuickMapping(true);
+    setQuickMapError(null);
+    setLanError(null);
+    setLanResult(null);
+    setLanScanInfo(null);
+
+    try {
+      const endpoint = backendMode === 'local_server' ? '/api/probe/lan' : `${LOCAL_AGENT_URL}/scan`;
+      const res = await apiFetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cidr: cleanCidr,
+          portRange: fastSpec,
+        }),
+      });
+      const data = (await res.json()) as LanScanResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error ?? 'Local LAN scan failed.');
+      }
+
+      const graph = lanScanToTopology(data);
+      setLanResult(graph);
+      setLanScanInfo({
+        scannedCount: data.scannedCount,
+        durationMs: data.durationMs,
+        cidr: data.cidr,
+        totalPortsScanned: data.totalPortsScanned ?? countPortsInSpec(fastSpec),
+      });
+
+      if (graph.nodes.length === 0) {
+        const msg = `Scan completed on ${data.cidr} with 0 responding hosts. Verify the subnet or try another interface below.`;
+        setQuickMapError(msg);
+        setLanError(msg);
+        return;
+      }
+
+      onCommitDiscovered(
+        graph.nodes,
+        graph.links,
+        'new',
+        `LAN ${data.cidr}`,
+        enableDaemon ? { enableDaemon: true } : undefined
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not complete quick LAN mapping. Check local scanner connection.';
+      setQuickMapError(msg);
+      setLanError(msg);
+    } finally {
+      setQuickMapping(false);
       setLanScanning(false);
     }
   };
@@ -1002,6 +1081,17 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
           </div>
         ) : tab === 'local_lan' ? (
           <div className="space-y-4">
+            <SelfHostQuickstartPanel
+              backendMode={backendMode}
+              cidrInput={cidrInput}
+              lanScanning={lanScanning}
+              quickMapping={quickMapping}
+              quickMapError={quickMapError}
+              scanningElapsedSec={scanningElapsedSec}
+              onQuickMapLan={(enableDaemon) => void runQuickMapLan(enableDaemon)}
+              onJumpToMonitor={onJumpToMonitor}
+            />
+
             <div className="bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 rounded-xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-neutral-800">
                 <div>
@@ -1068,7 +1158,7 @@ export function DiscoveryView({ existingNodes = [], onCommitDiscovered }: Discov
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => void triggerProtectedDownload('/api/download/linux-bundle.tar.gz?v=2.7.0', 'fyxor-netmap-linux-v2.7.0.tar.gz')}
+                        onClick={() => void triggerProtectedDownload(`/api/download/linux-bundle.tar.gz?v=${APP_VERSION}`, `fyxor-netmap-linux-v${APP_VERSION}.tar.gz`)}
                         className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />

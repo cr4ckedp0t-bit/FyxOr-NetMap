@@ -728,7 +728,9 @@ export function HostInspector({
           <div className="border border-slate-200 dark:border-neutral-800 rounded-lg divide-y divide-slate-200 dark:divide-neutral-800 mb-3">
             {node.services.map((svc, idx) => {
               const svcHealthy =
-                svc.state === 'open' && (typeof svc.httpStatus !== 'number' || svc.httpStatus < 400);
+                svc.state === 'open' &&
+                (typeof svc.httpStatus !== 'number' || svc.httpStatus < 400) &&
+                (typeof svc.tlsDaysRemaining !== 'number' || svc.tlsDaysRemaining > 0);
               const svcChecks = svc.uptimeChecks ?? 0;
               const svcSuccesses = svc.uptimeSuccesses ?? 0;
               const svcPct =
@@ -759,6 +761,20 @@ export function HostInspector({
                           ? `HTTP ${svc.httpStatus}`
                           : svc.state}
                       </span>
+                      {typeof svc.tlsDaysRemaining === 'number' && (
+                        <span
+                          title={`TLS cert${svc.tlsIssuer ? ` (${svc.tlsIssuer})` : ''}${svc.tlsExpiresAt ? ` expires ${new Date(svc.tlsExpiresAt).toLocaleDateString()}` : ''}`}
+                          className={`font-mono tabular-nums text-[10px] ${
+                            svc.tlsDaysRemaining <= 0
+                              ? 'text-red-600 dark:text-red-400 font-semibold'
+                              : svc.tlsDaysRemaining <= 14
+                                ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                : 'text-slate-500 dark:text-zinc-400'
+                          }`}
+                        >
+                          {svc.tlsDaysRemaining <= 0 ? 'TLS Exp' : `TLS ${svc.tlsDaysRemaining}d`}
+                        </span>
+                      )}
                       {svc.latencyMs !== null && svc.latencyMs !== undefined && (
                         <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-zinc-400">
                           {svc.latencyMs} ms
