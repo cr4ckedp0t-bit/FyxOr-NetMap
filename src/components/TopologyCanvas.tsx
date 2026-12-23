@@ -53,6 +53,7 @@ interface TopologyCanvasProps {
   onClearTrace: () => void;
   presentationStyle?: PresentationStyle;
   onChangePresentationStyle?: (style: PresentationStyle) => void;
+  onOpen3DLayerStack?: () => void;
 }
 
 function StatusGlyph({ status }: { status: NodeStatus }) {
@@ -213,6 +214,7 @@ export function TopologyCanvas({
   onClearTrace,
   presentationStyle: controlledPresentationStyle,
   onChangePresentationStyle,
+  onOpen3DLayerStack,
 }: TopologyCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
@@ -923,6 +925,18 @@ export function TopologyCanvas({
               </button>
             ))}
           </div>
+
+          {onOpen3DLayerStack && (
+            <button
+              type="button"
+              onClick={onOpen3DLayerStack}
+              title="Open 4-tier interactive 3D Layer Stack"
+              className="h-9 px-2.5 text-xs font-medium rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              3D Stack
+            </button>
+          )}
 
           <div
             className="flex items-center rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 p-0.5"

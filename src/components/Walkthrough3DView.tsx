@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   AlertTriangle,
+  Camera,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -13,6 +14,8 @@ import {
   LayoutGrid,
   Orbit,
   PanelRightOpen,
+  Pause,
+  Play,
   RotateCcw,
 } from 'lucide-react';
 import type { NetworkNode, TopologyMap } from '../types/network';
@@ -80,6 +83,7 @@ export function Walkthrough3DView({
   const [focusedTier, setFocusedTier] = useState<number | null>(null);
   const [layerTiers, setLayerTiers] = useState<LayerTierMeta[]>([]);
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [showcaseActive, setShowcaseActive] = useState(false);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
@@ -90,12 +94,18 @@ export function Walkthrough3DView({
   const cameraModeRef = useRef<CameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
 
+  const showcaseActiveRef = useRef(false);
+  showcaseActiveRef.current = showcaseActive;
+
+  const snapshotFnRef = useRef<(() => void) | null>(null);
+
   // Sync camera mode smoothly when controlled sceneMode switches from the TopBar dropdown
   const prevSceneModePropRef = useRef<ThreeSceneMode>(sceneMode);
   useEffect(() => {
     if (prevSceneModePropRef.current !== sceneMode) {
       prevSceneModePropRef.current = sceneMode;
       setFocusedTier(null);
+      setShowcaseActive(false);
       orbitGlideRef.current.active = false;
       setCameraMode(sceneMode === 'layers' ? 'overview' : 'walk');
     }
@@ -183,11 +193,70 @@ export function Walkthrough3DView({
       setInternalSceneMode(nextMode);
     }
     setFocusedTier(null);
+    setShowcaseActive(false);
     orbitGlideRef.current.active = false;
     setCameraMode(nextMode === 'layers' ? 'overview' : 'walk');
   };
 
+  const handleToggleShowcase = () => {
+    setShowcaseActive((prev) => {
+      const next = !prev;
+      if (next) {
+        if (cameraModeRef.current !== 'overview') {
+          setCameraMode('overview');
+        }
+        const world = worldRef.current;
+        if (world) {
+          setFocusedTier(null);
+          world.setFocusedTier(null);
+          orbitGlideRef.current.target.copy(world.overviewTarget);
+          orbitGlideRef.current.camPos.copy(world.overviewCameraPos);
+          orbitGlideRef.current.active = true;
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSnapshotPng = () => {
+    snapshotFnRef.current?.();
+  };
+
+  // Automatic tier spotlight cycle while Showcase Tour is active in 3D Layer Stack
+  useEffect(() => {
+    if (!showcaseActive || sceneMode !== 'layers' || layerTiers.length === 0) return;
+    const sequence: Array<number | null> = [null, ...[...layerTiers].reverse().map((t) => t.index)];
+    let step = 0;
+    const timer = window.setInterval(() => {
+      if (!showcaseActiveRef.current || cameraModeRef.current !== 'overview') return;
+      step = (step + 1) % sequence.length;
+      const tierIdx = sequence[step];
+      const world = worldRef.current;
+      if (!world) return;
+      setFocusedTier(tierIdx);
+      world.setFocusedTier(tierIdx);
+      if (tierIdx === null) {
+        orbitGlideRef.current.target.copy(world.overviewTarget);
+        orbitGlideRef.current.camPos.copy(world.overviewCameraPos);
+        orbitGlideRef.current.active = true;
+      } else {
+        const tier = world.layerTiers.find((t) => t.index === tierIdx);
+        if (tier) {
+          orbitGlideRef.current.target.set(0, tier.y + 1.4, 0);
+          orbitGlideRef.current.camPos.set(
+            tier.slabW * 0.56,
+            tier.y + 7.4,
+            Math.max(tier.slabW, tier.slabD) * 0.78
+          );
+          orbitGlideRef.current.active = true;
+        }
+      }
+    }, 4500);
+    return () => window.clearInterval(timer);
+  }, [showcaseActive, sceneMode, layerTiers]);
+
   const handleFocusTier = (tierIndex: number | null) => {
+    setShowcaseActive(false);
     const world = worldRef.current;
     setFocusedTier(tierIndex);
     if (!world) return;
@@ -469,6 +538,8 @@ export function Walkthrough3DView({
     const orbit = new OrbitControls(camera, renderer.domElement);
     orbit.enableDamping = true;
     orbit.dampingFactor = 0.07;
+    orbit.autoRotate = false;
+    orbit.autoRotateSpeed = 1.15;
     orbit.maxPolarAngle = activeSceneMode === 'layers' ? Math.PI * 0.58 : Math.PI / 2 - 0.04;
     orbit.minDistance = 4;
     orbit.maxDistance = Math.max(65, world.boundsRadius * 2.4);
@@ -476,6 +547,9 @@ export function Walkthrough3DView({
     orbit.enabled = cameraModeRef.current === 'overview';
     const onOrbitStart = () => {
       orbitGlideRef.current.active = false;
+      if (showcaseActiveRef.current) {
+        setShowcaseActive(false);
+      }
     };
     orbit.addEventListener('start', onOrbitStart);
     orbitControlRef.current = { orbit, camera };
@@ -483,6 +557,22 @@ export function Walkthrough3DView({
       camera.position.copy(world.overviewCameraPos);
       orbit.update();
     }
+
+    snapshotFnRef.current = () => {
+      renderer.render(scene, camera);
+      const dataUrl = renderer.domElement.toDataURL('image/png');
+      const slug =
+        (mapRef.current.name || 'fyxor-netmap')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 48) || 'fyxor-netmap';
+      const suffix = sceneModeRef.current === 'layers' ? 'layer-stack-3d' : 'campus-3d';
+      const link = document.createElement('a');
+      link.download = `${slug}-${suffix}.png`;
+      link.href = dataUrl;
+      link.click();
+    };
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -842,6 +932,9 @@ export function Walkthrough3DView({
         const glide = orbitGlideRef.current;
         if (flyFwd !== 0 || flyStrafe !== 0 || flyVert !== 0 || flyOrbitYaw !== 0) {
           glide.active = false;
+          if (showcaseActiveRef.current) {
+            setShowcaseActive(false);
+          }
           const isFast = keys.has('ShiftLeft') || keys.has('ShiftRight');
           const flySpeed = isFast ? 28 : 15;
 
@@ -894,6 +987,7 @@ export function Walkthrough3DView({
             glide.active = false;
           }
         }
+        orbit.autoRotate = showcaseActiveRef.current && !glide.active;
         orbit.update();
       }
 
@@ -944,6 +1038,7 @@ export function Walkthrough3DView({
 
       orbit.removeEventListener('start', onOrbitStart);
       orbitControlRef.current = null;
+      snapshotFnRef.current = null;
       orbit.dispose();
       world.dispose();
       worldRef.current = null;
@@ -1072,7 +1167,10 @@ export function Walkthrough3DView({
               <div className="inline-flex rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-100 dark:bg-neutral-900 p-0.5">
                 <button
                   type="button"
-                  onClick={() => setCameraMode('walk')}
+                  onClick={() => {
+                    setShowcaseActive(false);
+                    setCameraMode('walk');
+                  }}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded cursor-pointer transition-colors ${
                     cameraMode === 'walk'
                       ? 'bg-cyan-500 text-black'
@@ -1095,6 +1193,34 @@ export function Walkthrough3DView({
                   Flyover
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={handleToggleShowcase}
+                title={
+                  sceneMode === 'layers'
+                    ? 'Auto-orbit and cycle tier spotlights'
+                    : 'Auto-orbit 3D topology showcase'
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border cursor-pointer transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                  showcaseActive
+                    ? 'border-sky-500 bg-sky-600 text-white'
+                    : 'border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-neutral-800'
+                }`}
+              >
+                {showcaseActive ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {showcaseActive ? 'Stop Tour' : 'Showcase'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSnapshotPng}
+                title="Save clean HUD-free PNG screenshot"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-neutral-800 cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                Snapshot
+              </button>
 
               {/* Jump to Host Dropdown */}
               {map.nodes.length > 0 && (

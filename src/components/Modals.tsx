@@ -5,6 +5,7 @@ import { OS_LABELS, ROLE_LABELS } from './DeviceIcon';
 import { deriveSubnetFromIp, exportTopologyAsMarkdown, exportTopologyAsSvg } from '../utils/parsers';
 import { triggerProtectedDownload } from '../utils/authClient';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import type { ThreeSceneMode } from '../three/buildTopologyWorld';
 
 declare const __APP_VERSION__: string;
 const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.7.0';
@@ -252,13 +253,21 @@ export function AddHostModal({ existingNodes, onClose, onAddHost }: AddHostModal
 interface ExportModalProps {
   map: TopologyMap;
   isDark: boolean;
+  defaultThreeSceneMode?: ThreeSceneMode;
   onClose: () => void;
   onResetWorkspace: () => void;
 }
 
-export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportModalProps) {
+export function ExportModal({
+  map,
+  isDark,
+  defaultThreeSceneMode = 'layers',
+  onClose,
+  onResetWorkspace,
+}: ExportModalProps) {
   const [copied, setCopied] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [exportSceneMode, setExportSceneMode] = useState<ThreeSceneMode>(defaultThreeSceneMode);
   const [exporting3d, setExporting3d] = useState<'glb' | 'html' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const { isInstallable, isInstalled, install } = usePWAInstall();
@@ -293,8 +302,9 @@ export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportMo
     setExporting3d('glb');
     try {
       const { exportTopologyAsGlb } = await import('../three/export3d');
-      const glbBytes = await exportTopologyAsGlb(map, isDark);
-      downloadBlob(glbBytes as BlobPart, `${slug}-3d.glb`, 'model/gltf-binary');
+      const glbBytes = await exportTopologyAsGlb(map, isDark, exportSceneMode);
+      const suffix = exportSceneMode === 'layers' ? '3d-layer-stack' : '3d-campus';
+      downloadBlob(glbBytes as BlobPart, `${slug}-${suffix}.glb`, 'model/gltf-binary');
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Failed to generate 3D GLB scene.');
     } finally {
@@ -307,8 +317,9 @@ export function ExportModal({ map, isDark, onClose, onResetWorkspace }: ExportMo
     setExporting3d('html');
     try {
       const { exportTopologyAsWalkableHtml } = await import('../three/export3d');
-      const html = await exportTopologyAsWalkableHtml(map, isDark);
-      downloadBlob(html, `${slug}-3d-walk.html`, 'text/html;charset=utf-8');
+      const html = await exportTopologyAsWalkableHtml(map, isDark, exportSceneMode);
+      const suffix = exportSceneMode === 'layers' ? '3d-layer-stack' : '3d-walk';
+      downloadBlob(html, `${slug}-${suffix}.html`, 'text/html;charset=utf-8');
     } catch (err) {
       setExportError(
         err instanceof Error ? err.message : 'Failed to generate walkable 3D HTML scene.'
@@ -395,39 +406,75 @@ StartupWMClass=FyxOr NetMap
             <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
           </button>
 
-          <button
-            type="button"
-            disabled={exporting3d !== null}
-            onClick={handleExportWalkHtml}
-            className="w-full h-11 px-4 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-60 flex items-center justify-between text-sm font-medium cursor-pointer"
-          >
-            <span className="flex items-center gap-2">
-              <Globe className="w-4 h-4" />
-              {exporting3d === 'html' ? 'Building Walkable 3D Scene...' : 'Walkable 3D Environment (HTML)'}
-            </span>
-            {exporting3d === 'html' ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Download className="w-4 h-4" />
-            )}
-          </button>
+          <div className="rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900/60 p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-600 dark:text-zinc-400">
+                3D Export Scene
+              </span>
+              <div className="inline-flex rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setExportSceneMode('layers')}
+                  className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer transition-colors ${
+                    exportSceneMode === 'layers'
+                      ? 'bg-sky-600 text-white'
+                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  3D Layer Stack
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExportSceneMode('floor')}
+                  className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer transition-colors ${
+                    exportSceneMode === 'floor'
+                      ? 'bg-slate-900 text-white dark:bg-neutral-700 dark:text-white'
+                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  3D Campus
+                </button>
+              </div>
+            </div>
 
-          <button
-            type="button"
-            disabled={exporting3d !== null}
-            onClick={handleExportGlb}
-            className="w-full h-11 px-4 rounded-lg border border-slate-200 dark:border-neutral-800 hover:bg-slate-50 dark:hover:bg-neutral-900 disabled:opacity-60 flex items-center justify-between text-sm font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
-          >
-            <span className="flex items-center gap-2">
-              <Box className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
-              {exporting3d === 'glb' ? 'Generating 3D GLB Model...' : '3D Environment Model (GLB)'}
-            </span>
-            {exporting3d === 'glb' ? (
-              <Loader2 className="w-4 h-4 animate-spin text-slate-500 dark:text-zinc-400" />
-            ) : (
-              <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
-            )}
-          </button>
+            <button
+              type="button"
+              disabled={exporting3d !== null}
+              onClick={handleExportWalkHtml}
+              className="w-full h-10 px-3.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-60 flex items-center justify-between text-xs font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+            >
+              <span className="flex items-center gap-2">
+                <Globe className="w-4 h-4" />
+                {exporting3d === 'html'
+                  ? 'Building Standalone 3D Scene...'
+                  : `Interactive ${exportSceneMode === 'layers' ? '3D Layer Stack' : '3D Campus'} (HTML)`}
+              </span>
+              {exporting3d === 'html' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={exporting3d !== null}
+              onClick={handleExportGlb}
+              className="w-full h-10 px-3.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 hover:bg-slate-50 dark:hover:bg-neutral-900 disabled:opacity-60 flex items-center justify-between text-xs font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+            >
+              <span className="flex items-center gap-2">
+                <Box className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
+                {exporting3d === 'glb'
+                  ? 'Generating 3D GLB Model...'
+                  : `${exportSceneMode === 'layers' ? '3D Layer Stack' : '3D Campus'} Model (GLB)`}
+              </span>
+              {exporting3d === 'glb' ? (
+                <Loader2 className="w-4 h-4 animate-spin text-slate-500 dark:text-zinc-400" />
+              ) : (
+                <Download className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
+              )}
+            </button>
+          </div>
 
           {exportError && (
             <div className="px-3 py-2 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-red-700 dark:text-red-300">

@@ -862,6 +862,10 @@ export default function App() {
               }}
               presentationStyle={topologyPresentation}
               onChangePresentationStyle={setTopologyPresentation}
+              onOpen3DLayerStack={() => {
+                setThreeSceneMode('layers');
+                setActiveView('walkthrough');
+              }}
             />
 
             {(selectedNode || selectedLink) && (
@@ -1123,6 +1127,7 @@ export default function App() {
         <ExportModal
           map={activeMap}
           isDark={isDark}
+          defaultThreeSceneMode={activeView === 'walkthrough' ? threeSceneMode : 'layers'}
           onClose={() => setShowExport(false)}
           onResetWorkspace={handleResetWorkspace}
         />

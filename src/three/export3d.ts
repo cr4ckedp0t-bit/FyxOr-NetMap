@@ -1,12 +1,15 @@
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import type { TopologyMap } from '../types/network';
-import { buildTopologyWorld, type WorldCollider } from './buildTopologyWorld';
+import { buildTopologyWorld, type ThreeSceneMode, type WorldCollider } from './buildTopologyWorld';
 
 interface ExportedWalkMetadata {
   mapName: string;
   isDark: boolean;
+  sceneMode: ThreeSceneMode;
   spawn: { x: number; y: number; z: number; yaw: number };
+  overviewTarget: { x: number; y: number; z: number };
+  overviewCameraPos: { x: number; y: number; z: number };
   boundsRadius: number;
   colliders: WorldCollider[];
   nodes: Array<{
@@ -52,9 +55,10 @@ function uint8ToBase64(bytes: Uint8Array): string {
 
 async function buildGlbWithMeta(
   map: TopologyMap,
-  isDark: boolean
+  isDark: boolean,
+  sceneMode: ThreeSceneMode = 'floor'
 ): Promise<{ glb: Uint8Array; meta: ExportedWalkMetadata }> {
-  const world = buildTopologyWorld(map, isDark, 4, { forExport: true });
+  const world = buildTopologyWorld(map, isDark, 4, { forExport: true, sceneMode });
 
   try {
     const exportScene = new THREE.Scene();
@@ -89,11 +93,22 @@ async function buildGlbWithMeta(
     const meta: ExportedWalkMetadata = {
       mapName: map.name,
       isDark,
+      sceneMode,
       spawn: {
         x: world.spawnPosition.x,
         y: world.spawnPosition.y,
         z: world.spawnPosition.z,
         yaw: world.spawnYaw,
+      },
+      overviewTarget: {
+        x: world.overviewTarget.x,
+        y: world.overviewTarget.y,
+        z: world.overviewTarget.z,
+      },
+      overviewCameraPos: {
+        x: world.overviewCameraPos.x,
+        y: world.overviewCameraPos.y,
+        z: world.overviewCameraPos.z,
       },
       boundsRadius: world.boundsRadius,
       colliders: world.colliders,
@@ -122,18 +137,25 @@ async function buildGlbWithMeta(
   }
 }
 
-export async function exportTopologyAsGlb(map: TopologyMap, isDark: boolean): Promise<Uint8Array> {
-  const { glb } = await buildGlbWithMeta(map, isDark);
+export async function exportTopologyAsGlb(
+  map: TopologyMap,
+  isDark: boolean,
+  sceneMode: ThreeSceneMode = 'floor'
+): Promise<Uint8Array> {
+  const { glb } = await buildGlbWithMeta(map, isDark, sceneMode);
   return glb;
 }
 
 export async function exportTopologyAsWalkableHtml(
   map: TopologyMap,
-  isDark: boolean
+  isDark: boolean,
+  sceneMode: ThreeSceneMode = 'floor'
 ): Promise<string> {
-  const { glb, meta } = await buildGlbWithMeta(map, isDark);
+  const { glb, meta } = await buildGlbWithMeta(map, isDark, sceneMode);
   const glbBase64 = uint8ToBase64(glb);
-  const safeTitle = escapeHtmlText(`${map.name} — 3D Walkthrough`);
+  const safeTitle = escapeHtmlText(
+    `${map.name} — ${sceneMode === 'layers' ? '3D Layer Stack' : '3D Walkthrough'}`
+  );
   const safeMetaJson = escapeJsonForScriptTag(meta);
 
   return `<!doctype html>
@@ -294,8 +316,13 @@ export async function exportTopologyAsWalkableHtml(
       if (mode === 'overview') {
         if (document.pointerLockElement === renderer.domElement) document.exitPointerLock?.();
         orbit.enabled = true;
-        orbit.target.set(0, 1.2, 0);
-        camera.position.set(0, Math.max(18, meta.boundsRadius * 0.72), meta.boundsRadius * 0.95);
+        if (meta.overviewTarget && meta.overviewCameraPos) {
+          orbit.target.set(meta.overviewTarget.x, meta.overviewTarget.y, meta.overviewTarget.z);
+          camera.position.set(meta.overviewCameraPos.x, meta.overviewCameraPos.y, meta.overviewCameraPos.z);
+        } else {
+          orbit.target.set(0, 1.2, 0);
+          camera.position.set(0, Math.max(18, meta.boundsRadius * 0.72), meta.boundsRadius * 0.95);
+        }
         orbit.update();
         modeStatus.textContent = 'Orbit Flyover';
       } else {
@@ -304,10 +331,18 @@ export async function exportTopologyAsWalkableHtml(
       }
     }
 
+    if (meta.sceneMode === 'layers') {
+      setMode('overview');
+    }
+
     btnWalk.addEventListener('click', () => setMode('walk'));
     btnFly.addEventListener('click', () => setMode('overview'));
     hostSelect.addEventListener('change', (e) => { if (e.target.value) teleportToNode(e.target.value); });
     btnReset.addEventListener('click', () => {
+      if (meta.sceneMode === 'layers') {
+        setMode('overview');
+        return;
+      }
       teleport.x = meta.spawn.x; teleport.y = meta.spawn.y; teleport.z = meta.spawn.z;
       teleport.yaw = meta.spawn.yaw; teleport.pitch = -0.05; teleport.active = true;
       setMode('walk');

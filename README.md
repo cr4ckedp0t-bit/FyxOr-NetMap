@@ -17,7 +17,16 @@ FyxOr NetMap is built to stay slim, fast, and single-runtime: no Postgres, no In
 ### Interactive 2D Topology Canvas
 ![FyxOr NetMap 2D Topology Canvas](docs/screenshots/topology-2d.png)
 
-### 3D Network Walkthrough (Three.js)
+### 3D Layer Stack & Campus Walk (Three.js)
+Switch in one click from the **2D Blueprint Radial** canvas into the **4-Tier 3D Layer Stack**—an interactive glass blueprint tower that separates your infrastructure by architectural tier with vertical fiber trunks, tier spotlighting, synchronized flashing down-host beacons, a cinematic **Showcase Tour**, and one-click **Snapshot PNG** / `.glb` / standalone `.html` export:
+
+| Tier | Role Group | Mapped Devices |
+| :--- | :--- | :--- |
+| **T3 · Edge** | Perimeter & WAN | Cloud Gateways, Firewalls, VPN Concentrators |
+| **T2 · Core** | Routing & Switching | Core Routers, L2/L3 Distribution Switches, Inter-Tier Trunks |
+| **T1 · Compute** | Infrastructure & Data | Servers, Databases, NAS/Storage, Containers |
+| **T0 · Access** | Endpoints & Wireless | Workstations, Laptops, Phones, Access Points, Printers, IoT |
+
 ![FyxOr NetMap 3D Walkthrough](docs/screenshots/walkthrough-3d.png)
 
 | 30-Day Bandwidth, Latency & CPU/RAM History | SNMPv3 (USM) · LLDP · CDP Switch Discovery |
